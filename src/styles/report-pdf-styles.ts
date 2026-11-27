@@ -54,6 +54,13 @@ export const PDF_REPORT_CSS = `
   width: 12px;
 }
 
+/* Keep collapsed 1px outer borders clear of the printable page clip edge */
+.pdf-report-main-table {
+  width: 100%;
+  padding: 0 2px;
+  box-sizing: border-box;
+}
+
 .pdf-report-main-table table {
   width: 100%;
   border-collapse: collapse;
@@ -85,15 +92,6 @@ export const PDF_REPORT_CSS = `
   padding: 8px 7px;
   vertical-align: middle;
   box-sizing: border-box;
-}
-
-/* Ensure rightmost outer border is solid and immune to browser subpixel margin clipping */
-.pdf-report-main-table th:last-child,
-.pdf-report-main-table td:last-child,
-.pdf-report-main-table th.col-proof,
-.pdf-report-main-table th.col-consolidated-proof,
-.pdf-report-main-table td.proof-cell {
-  border-right: 2px solid #000000 !important;
 }
 
 .pdf-report-main-table th {

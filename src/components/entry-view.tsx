@@ -794,9 +794,12 @@ export function EntryView(props: EntryViewProps) {
     () =>
       [
         pdfStyles,
-        ".pdf-report-shell, .pdf-report-page { width: 100% !important; min-height: 100% !important; }",
+        ".pdf-report-shell, .pdf-report-page { width: 100% !important; min-height: 100% !important; background: transparent !important; color: var(--text-primary) !important; }",
         `.pdf-report-header { font-size: ${appliedPreviewSettings.headerFontSize}pt !important; margin-bottom: ${appliedPreviewSettings.headerMarginBottom}px !important; }`,
         `.pdf-report-page { padding: ${appliedPreviewSettings.contentPaddingTop}mm ${appliedPreviewSettings.contentPaddingRight}mm ${appliedPreviewSettings.contentPaddingBottom}mm ${appliedPreviewSettings.contentPaddingLeft}mm !important; font-family: ${appliedPreviewSettings.contentFontFamily} !important; font-size: ${appliedPreviewSettings.contentFontSize}pt !important; line-height: ${appliedPreviewSettings.contentLineHeight} !important; }`,
+        ".pdf-report-main-table th, .pdf-report-main-table td { border-color: color-mix(in srgb, var(--text-primary) 42%, transparent) !important; }",
+        ".pdf-report-main-table th { background: color-mix(in srgb, var(--surface-muted) 72%, transparent); }",
+        ':root[data-theme="dark"] .pdf-report-approval .approval-signature-img { filter: invert(0.92) contrast(1.08); mix-blend-mode: screen; }',
         !isMobileOrTablet
           ? [
               ".pdf-report-main-table .proof-image-trigger { position: relative; display: inline-block; max-width: 100%; cursor: zoom-in; }",
@@ -2323,12 +2326,12 @@ export function EntryView(props: EntryViewProps) {
               style={{ transform: `scale(${previewScale})` }}
             >
               <div
-                className="mx-auto isolate overflow-hidden rounded-[28px] border border-[var(--border-soft)]"
+                className="mx-auto isolate overflow-hidden rounded-[28px] border border-[var(--border-strong)] transition-colors duration-200"
                 style={{
                   width: paperPreview.width,
                   minHeight: paperPreview.minHeight,
-                  backgroundColor: "white",
-                  boxShadow: "0 16px 40px rgba(15, 23, 38, 0.18)",
+                  backgroundColor: "var(--surface-elevated)",
+                  boxShadow: "var(--shadow-card)",
                 }}
               >
                 <style
