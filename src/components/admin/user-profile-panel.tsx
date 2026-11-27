@@ -8,8 +8,14 @@ import {
   playSound,
   setUserSoundEnabled
 } from "../../lib/sound-utils";
+import {
+  getTeamOptions,
+  normalizeTeamCode,
+  resolveReporterTeam,
+} from "../../lib/reporter-team-utils";
 import { formatWitaDate, formatWitaDateTime } from "../../lib/time";
 import type { Report, ReporterDirectoryProfile } from "../../types/report";
+import type { TeamType } from "../../types/team-type";
 
 import { SpinnerIcon } from "./shared";
 const inputClassName = "field-input";
@@ -17,9 +23,15 @@ const inputClassName = "field-input";
 export function UserProfilePanel(props: {
   userSession: ReporterDirectoryProfile;
   userSubmitting: boolean;
-  onUserUpdateProfile: (name: string, pass: string) => Promise<void>;
+  onUserUpdateProfile: (
+    name: string,
+    pass: string,
+    nextTeam?: string | null,
+  ) => Promise<void>;
   onUserLogout: () => Promise<void>;
   reports?: Report[];
+  reporterProfiles?: ReporterDirectoryProfile[];
+  teamTypes?: TeamType[];
   bulkExporting?: boolean;
   onHandleBulkExport?: (reports: Report[]) => Promise<void>;
   onHandleDownloadDeviceBackupExcel?: (reports?: Report[]) => Promise<void>;
@@ -34,6 +46,32 @@ export function UserProfilePanel(props: {
   >("profile");
   const [name, setName] = useState(props.userSession.fullName);
   const [pass, setPass] = useState(props.userSession.password || "123123123");
+  const teamOptions = useMemo(() => getTeamOptions(props.teamTypes), [props.teamTypes]);
+  const teamResolution = useMemo(
+    () =>
+      resolveReporterTeam({
+        reporterName: props.userSession.fullName,
+        reports: props.reports ?? [],
+        reporterProfiles: props.reporterProfiles,
+        userSession: props.userSession,
+        teamTypes: props.teamTypes,
+      }),
+    [props.reporterProfiles, props.reports, props.teamTypes, props.userSession],
+  );
+  const [selectedTeam, setSelectedTeam] = useState<string>(() =>
+    normalizeTeamCode(
+      props.userSession.unitName ?? teamResolution.registeredTeam ?? "",
+      props.teamTypes,
+    ),
+  );
+  useEffect(() => {
+    setSelectedTeam(
+      normalizeTeamCode(
+        props.userSession.unitName ?? teamResolution.registeredTeam ?? "",
+        props.teamTypes,
+      ),
+    );
+  }, [props.teamTypes, props.userSession.id, props.userSession.unitName, teamResolution.registeredTeam]);
   const [showPass, setShowPass] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(() =>
     isUserSoundEnabled(props.userSession.id),
@@ -128,7 +166,7 @@ export function UserProfilePanel(props: {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    await props.onUserUpdateProfile(name, pass);
+    await props.onUserUpdateProfile(name, pass, selectedTeam || null);
   };
 
   return (
@@ -236,6 +274,35 @@ export function UserProfilePanel(props: {
                 required
                 className="w-full bg-[var(--surface-muted)] border border-[var(--border-soft)] focus:border-purple-500 rounded-xl px-4 py-3 text-sm focus:outline-none transition shadow-inner text-[var(--text-primary)]"
               />
+            </div>
+
+            <div>
+              <label
+                htmlFor="user-profile-team-select"
+                className="block text-xs font-semibold text-[var(--text-muted)] uppercase tracking-wider mb-2"
+              >
+                Tim / Unit Tugas Terdaftar
+              </label>
+              <select
+                id="user-profile-team-select"
+                value={selectedTeam}
+                onChange={(e) => setSelectedTeam(e.target.value)}
+                className="w-full bg-[var(--surface-muted)] border border-[var(--border-soft)] focus:border-purple-500 rounded-xl px-4 py-3 text-sm focus:outline-none transition shadow-inner text-[var(--text-primary)]"
+              >
+                <option value="">-- Belum Ditetapkan (Pilih saat isi laporan) --</option>
+                {teamOptions.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.name}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                {teamResolution.registrationSource === "profile"
+                  ? "Tersimpan pada profil akun Anda. Tim pada form laporan terkunci ke pilihan ini agar tidak berubah tanpa sengaja."
+                  : teamResolution.registrationSource === "history"
+                    ? `Terdeteksi dari ${teamResolution.dominantCount} dari ${teamResolution.totalDbReports} laporan sebelumnya. Simpan di sini jika ingin mengubah tim resmi akun Anda.`
+                    : "Tetapkan tim Anda di sini agar pilihan tim pada form laporan terkunci otomatis."}
+              </p>
             </div>
 
             <div>

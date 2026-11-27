@@ -4,6 +4,7 @@ import {
   askConfirmation,
   askDraftUploadConfirmation,
   askSlowSaveFallback,
+  askTeamMismatchConfirmation,
   closeSlowSaveFallback,
   openProgressToast,
   resolveSaveErrorContext,
@@ -102,7 +103,15 @@ import {
   authenticateReporter,
   registerReporter,
   updateReporterProfile,
+  updateReporterTeam,
 } from "../lib/report-service";
+import {
+  buildCoordinatorPatchForTeam,
+  getTeamDisplayName,
+  normalizeTeamCode,
+  resolveReporterTeam,
+  setLocalUserTeamOverride,
+} from "../lib/reporter-team-utils";
 import {
   DEFAULT_NOTIFICATION_SETTINGS,
   setRuntimeNotificationSettings,
@@ -340,6 +349,7 @@ export function useReportDashboard() {
     () => loadCachedTeamTypes<TeamType[]>() || [],
   );
   const teamTypesRef = useRef<TeamType[]>(teamTypes);
+  const userTouchedTeamRef = useRef(false);
   useEffect(() => {
     teamTypesRef.current = teamTypes;
   }, [teamTypes]);
@@ -406,6 +416,10 @@ export function useReportDashboard() {
     }
     return null;
   });
+  const userSessionRef = useRef<ReporterDirectoryProfile | null>(userSession);
+  useEffect(() => {
+    userSessionRef.current = userSession;
+  }, [userSession]);
   const [userAuthLoading, setUserAuthLoading] = useState(false);
   const [userSubmitting, setUserSubmitting] = useState(false);
   const [adminSession, setAdminSession] = useState<AdminSessionState | null>(null);
@@ -800,6 +814,33 @@ export function useReportDashboard() {
 
       setReports(mergedReports);
       setReporterProfiles(mergedProfiles);
+      const activeUserSession = userSessionRef.current;
+      if (activeUserSession) {
+        const matchedSessionProfile = mergedProfiles.find((p) =>
+          isSameReporterName(p.fullName, activeUserSession.fullName),
+        );
+        if (
+          matchedSessionProfile &&
+          matchedSessionProfile.unitName &&
+          matchedSessionProfile.unitName !== activeUserSession.unitName
+        ) {
+          setUserSession((latest) => {
+            if (!latest) return latest;
+            const synced = {
+              ...latest,
+              unitName: matchedSessionProfile.unitName,
+            };
+            userSessionRef.current = synced;
+            if (typeof window !== "undefined") {
+              window.localStorage.setItem(
+                "silahar:user-session",
+                JSON.stringify(synced),
+              );
+            }
+            return synced;
+          });
+        }
+      }
       setActiveReportTemplateConfig(dbATC);
       if (dbATC.headerLines && dbATC.headerLines.length > 0) {
         setAdminHeaderLinesDraft(dbATC.headerLines);
@@ -833,13 +874,41 @@ export function useReportDashboard() {
       }));
       saveCachedReports(mergedReports);
       saveCachedReporterNames(allReporterNames);
+      const latestSessionForDraft = userSessionRef.current;
+      const resolvedEmptyTeam = latestSessionForDraft
+        ? resolveReporterTeam({
+            reporterName: latestSessionForDraft.fullName,
+            reports: mergedReports,
+            reporterProfiles: mergedProfiles,
+            userSession: latestSessionForDraft,
+            teamTypes: dbTT,
+          }).registeredTeam
+        : null;
       setDraft((c) => {
+        const isBlankUntouched =
+          !hasMeaningfulDraft(c) &&
+          !loadedSearchReportId &&
+          !loadedLocalDraftId &&
+          !userTouchedTeamRef.current;
+
         const base =
-          hasMeaningfulDraft(c) || c.nama.trim()
-            ? c
-            : userSession
-            ? { ...createEmptyDraft(dbATC), nama: userSession.fullName }
-            : createEmptyDraft(dbATC);
+          isBlankUntouched && latestSessionForDraft
+            ? {
+                ...createEmptyDraft(
+                  dbATC,
+                  c.reportDate,
+                  resolvedEmptyTeam ?? c.tim,
+                ),
+                nama: latestSessionForDraft.fullName,
+              }
+            : hasMeaningfulDraft(c) || c.nama.trim()
+              ? c
+              : latestSessionForDraft
+                ? {
+                    ...createEmptyDraft(dbATC, undefined, resolvedEmptyTeam),
+                    nama: latestSessionForDraft.fullName,
+                  }
+                : createEmptyDraft(dbATC);
 
         const timCode = (base.tim || "PUSDALOPS").toLowerCase();
         const currentCoord = getTemplateApproverByRole(
@@ -987,6 +1056,10 @@ export function useReportDashboard() {
       return;
     }
     
+    if (key === "tim") {
+      userTouchedTeamRef.current = true;
+    }
+
     setDraft(c => {
       const updated = { ...c, [key]: value };
       if (key === "tim" || key === "reportDate") {
@@ -1563,8 +1636,25 @@ export function useReportDashboard() {
     setLoadedSearchReportId(null);
     setLoadedSearchSnapshot(null);
     setLoadedLocalDraftId(null);
+    userTouchedTeamRef.current = false;
     clearDraft();
-    const emptyDraft = createEmptyDraft(activeReportTemplateConfig, customDate);
+    const resolvedTeam = userSession
+      ? resolveReporterTeam({
+          reporterName: userSession.fullName,
+          reports: reportsRef.current,
+          reporterProfiles,
+          userSession,
+          teamTypes:
+            teamTypesRef.current.length > 0
+              ? teamTypesRef.current
+              : loadCachedTeamTypes<TeamType[]>(),
+        }).registeredTeam
+      : null;
+    const emptyDraft = createEmptyDraft(
+      activeReportTemplateConfig,
+      customDate,
+      resolvedTeam,
+    );
     if (userSession) {
       emptyDraft.nama = userSession.fullName;
     }
@@ -2025,7 +2115,63 @@ export function useReportDashboard() {
       }
     }
 
-    if (await askConfirmation(duplicateReport ? "Perbarui laporan?" : "Simpan laporan?", duplicateReport ? "Laporan sudah ada dan akan diperbarui." : "Laporan akan disimpan ke database.", duplicateReport ? "Perbarui" : "Simpan")) {
+    const activeTeamList =
+      teamTypesRef.current.length > 0
+        ? teamTypesRef.current
+        : loadCachedTeamTypes<TeamType[]>();
+    const teamCheck = resolveReporterTeam({
+      reporterName: draft.nama,
+      reports: reportsRef.current,
+      reporterProfiles,
+      userSession,
+      teamTypes: activeTeamList,
+    });
+    const currentNormalizedTeam = normalizeTeamCode(draft.tim, activeTeamList);
+    let draftToSave = draft;
+    let confirmApproved = false;
+
+    if (
+      teamCheck.expectedTeamForCheck &&
+      currentNormalizedTeam !== teamCheck.expectedTeamForCheck
+    ) {
+      const mismatchChoice = await askTeamMismatchConfirmation({
+        reporterName: draft.nama.trim(),
+        currentTeamLabel: getTeamDisplayName(draft.tim, activeTeamList),
+        expectedTeamLabel: getTeamDisplayName(
+          teamCheck.expectedTeamForCheck,
+          activeTeamList,
+        ),
+        reason: teamCheck.checkReason,
+      });
+
+      if (mismatchChoice === "cancel") {
+        return;
+      }
+
+      if (mismatchChoice === "use-expected") {
+        const patch = buildCoordinatorPatchForTeam(
+          teamCheck.expectedTeamForCheck,
+          activeTeamList,
+          activeReportTemplateConfig,
+          draft.reportDate,
+        );
+        draftToSave = normalizeDraft({ ...draft, ...patch });
+        setDraft(draftToSave);
+      }
+
+      confirmApproved = true;
+    }
+
+    if (
+      confirmApproved ||
+      (await askConfirmation(
+        duplicateReport ? "Perbarui laporan?" : "Simpan laporan?",
+        duplicateReport
+          ? "Laporan sudah ada dan akan diperbarui."
+          : "Laporan akan disimpan ke database.",
+        duplicateReport ? "Perbarui" : "Simpan",
+      ))
+    ) {
       setSubmitting(true);
       const toast = openProgressToast("Menyimpan laporan", [{ id: "prepare", label: "Menyiapkan" }, { id: "activities", label: "Menyimpan" }, { id: "photos", label: "Memproses" }, { id: "finalize", label: "Finalisasi" }]);
       let slowPromptResolved = false;
@@ -2044,9 +2190,9 @@ export function useReportDashboard() {
         });
       }, SLOW_SAVE_PROMPT_DELAY_MS);
       try {
-        const submittedDate = draft.reportDate;
+        const submittedDate = draftToSave.reportDate;
         await saveReportToDatabase(
-          draft,
+          draftToSave,
           pendingPhotos,
           sourceReport ?? duplicateReport,
           reportRules,
@@ -2057,7 +2203,7 @@ export function useReportDashboard() {
         closeSlowSaveFallback();
         toast.close();
         await loadDashboardData();
-        setDeviceSubmittedNames(pushDeviceSubmittedName(draft.nama));
+        setDeviceSubmittedNames(pushDeviceSubmittedName(draftToSave.nama));
 
         const canPickAnyDate =
           OFFLINE_EMERGENCY_MODE.forceAllowAnyReportDate ||
@@ -2346,7 +2492,35 @@ export function useReportDashboard() {
         window.localStorage.setItem("silahar:user-session", JSON.stringify(profile));
         window.localStorage.setItem("silahar:last-login-username", profile.fullName);
       }
-      setDraft((current) => normalizeDraft({ ...current, nama: profile.fullName }));
+      const resolvedOnLogin = resolveReporterTeam({
+        reporterName: profile.fullName,
+        reports: reportsRef.current,
+        reporterProfiles,
+        userSession: profile,
+        teamTypes:
+          teamTypesRef.current.length > 0
+            ? teamTypesRef.current
+            : loadCachedTeamTypes<TeamType[]>(),
+      }).registeredTeam;
+      setDraft((current) => {
+        if (
+          resolvedOnLogin &&
+          !hasMeaningfulDraft(current) &&
+          !loadedSearchReportId &&
+          !loadedLocalDraftId
+        ) {
+          const patch = buildCoordinatorPatchForTeam(
+            resolvedOnLogin,
+            teamTypesRef.current.length > 0
+              ? teamTypesRef.current
+              : loadCachedTeamTypes<TeamType[]>(),
+            activeReportTemplateConfig,
+            current.reportDate,
+          );
+          return normalizeDraft({ ...current, nama: profile.fullName, ...patch });
+        }
+        return normalizeDraft({ ...current, nama: profile.fullName });
+      });
       setView("entry");
       await showSuccess("Login Berhasil", `Selamat datang, ${profile.fullName}!`);
     } catch (err: any) {
@@ -2403,7 +2577,11 @@ export function useReportDashboard() {
     await showSuccess("Logout Berhasil", "Sesi Anda telah ditutup.");
   }
 
-  async function handleUserUpdateProfile(nextName: string, nextPass: string) {
+  async function handleUserUpdateProfile(
+    nextName: string,
+    nextPass: string,
+    nextTeam?: string | null,
+  ) {
     if (!userSession) return;
     if (!nextName.trim() || !nextPass) {
       await showError("Data tidak lengkap", "Nama dan password tidak boleh kosong.");
@@ -2412,18 +2590,54 @@ export function useReportDashboard() {
     setUserSubmitting(true);
     try {
       await updateReporterProfile(userSession.id, nextName, nextPass);
-      const updatedProfile = {
+      const activeTeamList =
+        teamTypesRef.current.length > 0
+          ? teamTypesRef.current
+          : loadCachedTeamTypes<TeamType[]>();
+      const normalizedTeam =
+        nextTeam !== undefined
+          ? normalizeTeamCode(nextTeam, activeTeamList) || null
+          : userSession.unitName ?? null;
+
+      if (nextTeam !== undefined) {
+        setLocalUserTeamOverride(userSession.id, normalizedTeam);
+        await updateReporterTeam(userSession.id, normalizedTeam, {
+          primaryId: userSession.primaryId,
+          legacyId: userSession.legacyId,
+          fullName: nextName,
+        });
+      }
+
+      const updatedProfile: ReporterDirectoryProfile = {
         ...userSession,
         fullName: nextName,
-        password: nextPass
+        password: nextPass,
+        unitName: normalizedTeam,
       };
+      userSessionRef.current = updatedProfile;
       setUserSession(updatedProfile);
       if (typeof window !== "undefined") {
         window.localStorage.setItem("silahar:user-session", JSON.stringify(updatedProfile));
       }
-      setDraft((current) => normalizeDraft({ ...current, nama: nextName }));
+      setDraft((current) => {
+        if (
+          normalizedTeam &&
+          !hasMeaningfulDraft(current) &&
+          !loadedSearchReportId &&
+          !loadedLocalDraftId
+        ) {
+          const patch = buildCoordinatorPatchForTeam(
+            normalizedTeam,
+            activeTeamList,
+            activeReportTemplateConfig,
+            current.reportDate,
+          );
+          return normalizeDraft({ ...current, nama: nextName, ...patch });
+        }
+        return normalizeDraft({ ...current, nama: nextName });
+      });
       await loadDashboardData();
-      await showSuccess("Profil Diperbarui", "Nama dan password Anda berhasil disimpan.");
+      await showSuccess("Profil Diperbarui", "Profil akun, password, dan tim Anda berhasil disimpan.");
     } catch (err: any) {
       await showError("Gagal Memperbarui Profil", err.message || "Terjadi kesalahan.");
     } finally {

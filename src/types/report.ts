@@ -57,6 +57,7 @@ export type DraftReport = Omit<
 export type ReporterDirectoryProfile = {
   id: string;
   fullName: string;
+  unitName?: string | null;
   firstReportedAt: string | null;
   lastReportedAt: string | null;
   totalReports: number;

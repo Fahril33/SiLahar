@@ -120,6 +120,52 @@ export async function askConfirmation(
   return result.isConfirmed;
 }
 
+export async function askTeamMismatchConfirmation(options: {
+  reporterName: string;
+  currentTeamLabel: string;
+  expectedTeamLabel: string;
+  reason: string;
+}): Promise<"use-expected" | "keep-current" | "cancel"> {
+  const result = await Swal.fire({
+    title: "Tim Laporan Tidak Sesuai Biasanya",
+    icon: "warning",
+    html: `
+      <div style="text-align:left; font-size:0.9rem; line-height:1.55;">
+        <p style="margin:0 0 0.65rem;">
+          Petugas <strong>${escapeHtml(options.reporterName)}</strong> ${escapeHtml(options.reason)}.
+        </p>
+        <div style="border-radius:12px; padding:0.65rem 0.85rem; background:color-mix(in srgb, var(--warning) 12%, transparent); border:1px solid color-mix(in srgb, var(--warning) 35%, transparent); font-size:0.83rem;">
+          <div>Tim terdaftar / biasanya: <strong>${escapeHtml(options.expectedTeamLabel)}</strong></div>
+          <div style="margin-top:0.2rem;">Tim pada laporan ini: <strong>${escapeHtml(options.currentTeamLabel)}</strong></div>
+        </div>
+        <p style="margin:0.65rem 0 0; font-size:0.82rem; color:var(--text-muted);">
+          Pilih tim yang ingin digunakan sebelum menyimpan ke database.
+        </p>
+      </div>
+    `,
+    showCancelButton: true,
+    showDenyButton: true,
+    confirmButtonText: `Ganti ke ${options.expectedTeamLabel} & Simpan`,
+    denyButtonText: `Tetap ${options.currentTeamLabel}`,
+    cancelButtonText: "Batal",
+    reverseButtons: true,
+    customClass: {
+      popup: confirmPopupClass,
+      title: "swal-dialog-title",
+      htmlContainer: "swal-dialog-text",
+      icon: "swal-dialog-icon",
+      confirmButton: "swal-confirm",
+      denyButton: "swal-cancel",
+      cancelButton: "swal-cancel",
+    },
+    buttonsStyling: false,
+  });
+
+  if (result.isConfirmed) return "use-expected";
+  if (result.isDenied) return "keep-current";
+  return "cancel";
+}
+
 export interface AskPasswordConfirmationOptions {
   title: string;
   text: string;

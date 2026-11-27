@@ -456,6 +456,13 @@ export default function App() {
             navbarSlot={navbarPosition !== "top" ? compactNavbar : null}
             isOnline={isOnline}
             teamTypes={dashboard.teamTypes}
+            reports={dashboard.reports}
+            reporterProfiles={dashboard.reporterProfiles}
+            onOpenUserSettings={
+              dashboard.userSession
+                ? () => dashboard.setView("admin")
+                : undefined
+            }
           />
         ) : null}
 
@@ -592,6 +599,7 @@ export default function App() {
             }
             deviceBackupBulkUploading={dashboard.deviceBackupBulkUploading}
             isOnline={isOnline}
+            teamTypes={dashboard.teamTypes}
             onReloadReports={dashboard.handleReloadDashboardData}
           />
         ) : null}

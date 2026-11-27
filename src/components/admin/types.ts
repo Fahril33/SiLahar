@@ -11,6 +11,7 @@ import type {
 } from "../../types/excel-template";
 import type { NotificationSettings } from "../../types/notification-settings";
 import type { Report, ReporterDirectoryProfile } from "../../types/report";
+import type { TeamType } from "../../types/team-type";
 import type { ReportRules } from "../../types/report-rules";
 import type {
   ReportTemplateApproverDraft,
@@ -22,7 +23,12 @@ export type AdminDashboardViewProps = {
   adminSession: AdminSessionState | null;
   userSession?: ReporterDirectoryProfile | null;
   userSubmitting?: boolean;
-  onUserUpdateProfile?: (name: string, pass: string) => Promise<void>;
+  teamTypes?: TeamType[];
+  onUserUpdateProfile?: (
+    name: string,
+    pass: string,
+    nextTeam?: string | null,
+  ) => Promise<void>;
   onUserLogout?: () => Promise<void>;
   adminEmail: string;
   setAdminEmail: (value: string) => void;

@@ -66,6 +66,8 @@ export function AdminDashboardView(props: AdminDashboardViewProps) {
           onUserUpdateProfile={props.onUserUpdateProfile || (async () => { })}
           onUserLogout={props.onUserLogout || (async () => { })}
           reports={props.reports}
+          reporterProfiles={props.reporterProfiles}
+          teamTypes={props.teamTypes}
           bulkExporting={props.bulkExporting}
           onHandleBulkExport={props.onHandleBulkExport}
           onHandleDownloadDeviceBackupExcel={props.onHandleDownloadDeviceBackupExcel}

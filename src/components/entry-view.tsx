@@ -19,6 +19,12 @@ import {
   extractReportPreviewPhotos,
 } from "./report-pdf-document";
 import { ReportPhotoPopover } from "./report-photo-popover";
+import {
+  getTeamDisplayName,
+  getTeamOptions,
+  normalizeTeamCode,
+  resolveReporterTeam,
+} from "../lib/reporter-team-utils";
 import { extractImageFilesFromClipboard } from "../lib/image-optimizer";
 import pdfStyles from "../styles/report-pdf.css?inline";
 
@@ -304,6 +310,9 @@ type EntryViewProps = {
   navbarSlot?: ReactNode;
   isOnline: boolean;
   teamTypes?: TeamType[];
+  reports?: Report[];
+  reporterProfiles?: ReporterDirectoryProfile[];
+  onOpenUserSettings?: () => void;
 };
 
 function SaveIcon(props: { className?: string }) {
@@ -709,6 +718,63 @@ export function EntryView(props: EntryViewProps) {
     setBypassHolidayBlock(false);
   }, [props.draft.reportDate]);
 
+  const teamOptions = useMemo(
+    () => getTeamOptions(activeTeamTypes),
+    [activeTeamTypes],
+  );
+
+  const teamResolution = useMemo(
+    () =>
+      resolveReporterTeam({
+        reporterName: props.draft.nama,
+        reports: props.reports ?? [],
+        reporterProfiles: props.reporterProfiles,
+        userSession: props.userSession,
+        teamTypes: activeTeamTypes,
+      }),
+    [
+      activeTeamTypes,
+      props.draft.nama,
+      props.reporterProfiles,
+      props.reports,
+      props.userSession,
+    ],
+  );
+
+  const isTeamLockedByRegistration = Boolean(
+    props.userSession &&
+      !OFFLINE_EMERGENCY_MODE.disableLoginRequirement &&
+      !props.isAdmin &&
+      teamResolution.registeredTeam,
+  );
+
+  const normalizedDraftTeam = normalizeTeamCode(props.draft.tim, activeTeamTypes);
+  const selectTeamOptions = useMemo(() => {
+    if (
+      normalizedDraftTeam &&
+      !teamOptions.some((opt) => opt.code === normalizedDraftTeam)
+    ) {
+      return [
+        ...teamOptions,
+        { code: normalizedDraftTeam, name: normalizedDraftTeam },
+      ];
+    }
+    return teamOptions;
+  }, [normalizedDraftTeam, teamOptions]);
+
+  const hasTeamMismatch = Boolean(
+    teamResolution.expectedTeamForCheck &&
+      normalizedDraftTeam &&
+      normalizedDraftTeam !== teamResolution.expectedTeamForCheck,
+  );
+
+  function applyTeamSelection(nextTeamCode: string) {
+    const normalizedNext =
+      normalizeTeamCode(nextTeamCode, activeTeamTypes) ||
+      nextTeamCode.trim().toUpperCase();
+    props.onChange("tim", normalizedNext);
+  }
+
   const holidayInfo = useMemo(
     () => getHolidayInfo(props.draft.reportDate),
     [props.draft.reportDate],
@@ -1000,7 +1066,7 @@ export function EntryView(props: EntryViewProps) {
                     onChange={(value) => props.onChange("nama", value)}
                     options={props.reporterNames}
                     placeholder="Nama Anda"
-                    className={inputClassName}
+                    className={`${inputClassName} h-[52px]`}
                     disabled={Boolean(
                       props.userSession &&
                         !OFFLINE_EMERGENCY_MODE.disableLoginRequirement &&
@@ -1072,52 +1138,85 @@ export function EntryView(props: EntryViewProps) {
                     onChange={(event) =>
                       props.onChange("reportDate", event.target.value)
                     }
-                    className={`${inputClassName} ${!props.canUseAnyReportDate ? "cursor-not-allowed opacity-75 bg-[var(--surface-muted)]" : ""}`}
+                    className={`${inputClassName} h-[52px] ${!props.canUseAnyReportDate ? "cursor-not-allowed opacity-75 bg-[var(--surface-muted)]" : ""}`}
                   />
                 </label>
                 <label className="space-y-2">
-                  <span className="text-sm font-medium">Tim</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-sm font-medium">Tim</span>
+                    <div
+                      tabIndex={0}
+                      className="ui-tooltip-group relative inline-flex items-center text-[var(--text-muted)] hover:text-[var(--info)] focus:outline-none cursor-pointer"
+                    >
+                      <InfoIcon className="h-4 w-4" />
+                      <div className="ui-tooltip ui-tooltip-left min-w-[220px]">
+                        {isTeamLockedByRegistration ? (
+                          <span>
+                            Tim terkunci otomatis sesuai{" "}
+                            {teamResolution.registrationSource === "profile"
+                              ? "profil akun Anda"
+                              : "riwayat laporan sebelumnya di database"}
+                            . Ubah tim tetap melalui halaman{" "}
+                            <strong className="font-semibold">Seting User</strong>.
+                          </span>
+                        ) : props.userSession && !props.isAdmin ? (
+                          "Anda belum terdaftar di tim tetap. Pilih tim untuk laporan ini atau tetapkan di Seting User."
+                        ) : (
+                          "Pilih tim pelaksana yang bertanggung jawab atas laporan ini."
+                        )}
+                      </div>
+                    </div>
+                  </div>
                   <select
-                    value={props.draft.tim}
-                    onChange={(event) => {
-                      const newTim = event.target.value;
-                      props.onChange("tim", newTim);
-                      const matchingTeam = activeTeamTypes.find(
-                        (t) =>
-                          (t.code ? t.code.toUpperCase() : t.name.toUpperCase()) === newTim.toUpperCase() ||
-                          t.name.toUpperCase() === newTim.toUpperCase(),
-                      );
-                      if (matchingTeam) {
-                        props.onChange("approverCoordinator", matchingTeam.coordinatorName || "");
-                        props.onChange("approverCoordinatorNip", matchingTeam.coordinatorNip || "");
-                        props.onChange(
-                          "approverCoordinatorLabel",
-                          matchingTeam.coordinatorLabel || `KOORDINATOR ${(matchingTeam.code || newTim).toUpperCase()}`,
-                        );
-                        props.onChange(
-                          "approverCoordinatorSignatureUrl",
-                          matchingTeam.signatureUrl || "",
-                        );
-                      }
-                    }}
-                    className={inputClassName}
+                    value={normalizedDraftTeam || props.draft.tim}
+                    disabled={isTeamLockedByRegistration}
+                    onChange={(event) => applyTeamSelection(event.target.value)}
+                    className={`${inputClassName} h-[52px] ${isTeamLockedByRegistration ? "cursor-not-allowed opacity-75 bg-[var(--surface-muted)]" : ""}`}
                   >
-                    {(activeTeamTypes.length > 0
-                      ? activeTeamTypes
-                      : [
-                          { id: "pusdalops", code: "pusdalops", name: "PUSDALOPS" },
-                          { id: "trc", code: "trc", name: "TRC" },
-                        ]
-                    ).map((t) => {
-                      const codeVal = t.code ? t.code.toUpperCase() : t.name.toUpperCase();
-                      return (
-                        <option key={t.id} value={codeVal}>
-                          {t.name}
-                        </option>
-                      );
-                    })}
+                    {selectTeamOptions.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.name}
+                      </option>
+                    ))}
                   </select>
                 </label>
+                {hasTeamMismatch && teamResolution.expectedTeamForCheck ? (
+                  <div className="team-mismatch-alert md:col-span-2">
+                    <span>
+                      <strong>Periksa tim laporan:</strong>{" "}
+                      {props.draft.nama.trim() || "Petugas"}{" "}
+                      {teamResolution.checkReason}, sedangkan draft ini disetel ke{" "}
+                      <strong>
+                        {getTeamDisplayName(props.draft.tim, activeTeamTypes)}
+                      </strong>
+                      .
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyTeamSelection(teamResolution.expectedTeamForCheck!)
+                        }
+                        className="warning-link focus:outline-none"
+                      >
+                        Gunakan{" "}
+                        {getTeamDisplayName(
+                          teamResolution.expectedTeamForCheck,
+                          activeTeamTypes,
+                        )}
+                      </button>
+                      {props.onOpenUserSettings ? (
+                        <button
+                          type="button"
+                          onClick={props.onOpenUserSettings}
+                          className="warning-link focus:outline-none"
+                        >
+                          Seting User
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
               </div>
               <div className="text-xs text-[var(--text-muted)] mt-1 flex-1">
                 Hari / Tanggal dokumen: <span className="font-semibold">{props.draft.tanggal}</span>

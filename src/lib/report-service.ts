@@ -73,6 +73,7 @@ type AdminProfileRow = {
 type ReporterDirectoryRow = {
   id: string;
   full_name: string;
+  unit_name?: string | null;
   first_reported_at: string | null;
   last_reported_at: string | null;
   total_reports: number | null;
@@ -111,6 +112,7 @@ function mapReporterDirectoryRow(
   return {
     id: row.id,
     fullName: row.full_name,
+    unitName: row.unit_name ? row.unit_name.trim().toUpperCase() : null,
     firstReportedAt: row.first_reported_at,
     lastReportedAt: row.last_reported_at,
     totalReports: Number(row.total_reports ?? 0),
@@ -541,6 +543,15 @@ export async function fetchReporterDirectoryProfiles() {
       const [dirRes, auditRes] = await Promise.all([
         (async () => {
           try {
+            const withTeam = await client
+              .from("reporter_directory")
+              .select(
+                "id, full_name, unit_name, first_reported_at, last_reported_at, total_reports, is_active",
+              )
+              .order("full_name", { ascending: true });
+            if (!withTeam.error) {
+              return withTeam;
+            }
             return await client
               .from("reporter_directory")
               .select(
@@ -591,6 +602,9 @@ export async function fetchReporterDirectoryProfiles() {
             ...existing,
             id: isPrimary ? profile.id : existing.id,
             fullName: isPrimary ? profile.fullName : existing.fullName,
+            unitName: isPrimary
+              ? profile.unitName ?? existing.unitName ?? null
+              : existing.unitName ?? profile.unitName ?? null,
             primaryId: isPrimary ? profile.id : existing.primaryId,
             legacyId: !isPrimary ? profile.id : existing.legacyId,
             primaryReportsCount: isPrimary
@@ -1682,9 +1696,29 @@ export async function authenticateReporter(
           }
         }
 
+        let unitName: string | null = null;
+        const unitClients =
+          client !== supabase && supabase ? [supabase, client] : [client];
+        for (const unitClient of unitClients) {
+          try {
+            const { data: unitRow } = await unitClient
+              .from("reporter_directory")
+              .select("unit_name")
+              .eq(client === unitClient ? "id" : "full_name", client === unitClient ? row.id : row.full_name)
+              .maybeSingle();
+            if (unitRow && typeof unitRow.unit_name === "string" && unitRow.unit_name.trim()) {
+              unitName = unitRow.unit_name.trim().toUpperCase();
+              break;
+            }
+          } catch {
+            // try next client
+          }
+        }
+
         return {
           id: row.id,
           fullName: row.full_name,
+          unitName,
           firstReportedAt: row.first_reported_at,
           lastReportedAt: row.last_reported_at,
           totalReports: row.total_reports,
@@ -1721,12 +1755,80 @@ export async function registerReporter(name: string, pass: string): Promise<Repo
   return {
     id: row.id,
     fullName: row.full_name,
+    unitName: null,
     firstReportedAt: row.first_reported_at,
     lastReportedAt: row.last_reported_at,
     totalReports: row.total_reports,
     isActive: row.is_active,
     password: pass
   };
+}
+
+export async function updateReporterTeam(
+  reporterId: string,
+  nextTeam: string | null | undefined,
+  options?: {
+    primaryId?: string | null;
+    legacyId?: string | null;
+    fullName?: string;
+  },
+): Promise<{ syncedToDb: boolean }> {
+  const clients = getReadSupabaseClients();
+  if (clients.length === 0) {
+    return { syncedToDb: false };
+  }
+
+  const cleanedTeam = (nextTeam || "").trim().toUpperCase();
+  let updatedAny = false;
+
+  for (const client of clients) {
+    const isPrimary = client === supabase;
+    let targetId = isPrimary
+      ? options?.primaryId || reporterId
+      : options?.legacyId || reporterId;
+
+    try {
+      if (options?.fullName && (!targetId || targetId.startsWith("orphan-"))) {
+        const { data: found } = await client
+          .from("reporter_directory")
+          .select("id")
+          .eq("full_name", options.fullName.trim())
+          .maybeSingle();
+        if (found?.id) {
+          targetId = found.id;
+        }
+      }
+
+      if (!targetId || targetId.startsWith("orphan-")) continue;
+
+      const { error: rpcErr } = await client.rpc("update_reporter_team", {
+        reporter_id: targetId,
+        next_team: cleanedTeam,
+      });
+
+      if (!rpcErr) {
+        updatedAny = true;
+      } else {
+        // Admin fallback if RPC not yet migrated on this client
+        const { error: directErr } = await client
+          .from("reporter_directory")
+          .update({
+            unit_name: cleanedTeam || null,
+          })
+          .eq("id", targetId);
+
+        if (!directErr) {
+          updatedAny = true;
+        } else {
+          logSafeWarn("update_reporter_team RPC/update belum tersedia di client:", rpcErr);
+        }
+      }
+    } catch (err) {
+      logSafeWarn("Gagal menyinkronkan unit_name tim pelapor:", err);
+    }
+  }
+
+  return { syncedToDb: updatedAny };
 }
 
 export async function updateReporterProfile(

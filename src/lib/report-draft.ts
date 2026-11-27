@@ -83,8 +83,9 @@ export function normalizeDraft(draft: DraftReport): DraftReport {
 export function createEmptyDraft(
   templateConfig?: ReportTemplateConfig | null,
   initialReportDate?: string,
+  initialTim?: string | null,
 ) {
-  const defaultTim = "PUSDALOPS";
+  const defaultTim = (initialTim || "").trim().toUpperCase() || "PUSDALOPS";
   const targetDate = initialReportDate || getWitaToday();
   const cachedTeamTypes = loadCachedTeamTypes<TeamType[]>();
   const registeredCoord = getRegisteredCoordinatorForTeam(
@@ -100,6 +101,7 @@ export function createEmptyDraft(
 
   return normalizeDraft({
     ...defaultDraft,
+    tim: defaultTim,
     templateId: templateConfig?.id ?? defaultDraft.templateId,
     reportDate: targetDate,
     tanggal: getWitaDisplayDateUppercase(targetDate),
