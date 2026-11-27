@@ -6,9 +6,12 @@ import {
   legacySupabaseUrl,
 } from "./supabase";
 import { normalizeStoragePath, isStorageImage } from "./media-utils";
+import { normalizeReporterName } from "./reporter-name";
 import { invalidateMediaReferences } from "./media-service";
+import { recordAuditEvent } from "./audit-log-service";
 import type {
   MediaMigrationBucketId,
+  MediaMigrationExecutionStepState,
   MediaMigrationItem,
   MediaMigrationItemStatus,
   MediaMigrationOptions,
@@ -264,29 +267,43 @@ export async function scanMediaMigration(
   }
 
   const primaryReportsMap = new Map<string, FullReportRow>();
-  const primaryReportsByKey = new Map<string, FullReportRow>(); // `${report_date}:::${reporter_name.toLowerCase()}`
+  const primaryReportsByKey = new Map<string, FullReportRow[]>(); // `${report_date}:::${normalizedName}` -> rows
   for (const r of primaryReports) {
     primaryReportsMap.set(r.id, r);
     if (r.report_date && r.reporter_name) {
-      const key = `${r.report_date}:::${r.reporter_name.trim().toLowerCase()}`;
-      primaryReportsByKey.set(key, r);
+      const key = `${r.report_date}:::${normalizeReporterName(r.reporter_name)}`;
+      const list = primaryReportsByKey.get(key) || [];
+      list.push(r);
+      primaryReportsByKey.set(key, list);
     }
   }
 
   const primaryActivitiesMap = new Map<string, FullActivityRow>();
+  const primaryActivitiesByReport = new Map<string, FullActivityRow[]>();
   const primaryActivitiesByReportAndOrder = new Map<string, FullActivityRow>(); // `${report_id}:::${order}`
   for (const a of primaryActivities) {
     primaryActivitiesMap.set(a.id, a);
+    if (a.report_id) {
+      const list = primaryActivitiesByReport.get(a.report_id) || [];
+      list.push(a);
+      primaryActivitiesByReport.set(a.report_id, list);
+    }
     if (a.report_id && a.activity_order != null) {
       primaryActivitiesByReportAndOrder.set(`${a.report_id}:::${a.activity_order}`, a);
     }
   }
 
   const primaryPhotosByPath = new Map<string, FullPhotoRow>();
+  const primaryPhotosByActivity = new Map<string, FullPhotoRow[]>();
   for (const p of primaryPhotos) {
     if (p.storage_path) {
       const clean = sanitizeCleanPath(p.storage_path, "daily-report-proofs");
       primaryPhotosByPath.set(clean, p);
+    }
+    if (p.activity_id) {
+      const list = primaryPhotosByActivity.get(p.activity_id) || [];
+      list.push(p);
+      primaryPhotosByActivity.set(p.activity_id, list);
     }
   }
 
@@ -307,7 +324,7 @@ export async function scanMediaMigration(
       legReps = await fetchAllRowsSafe<FullReportRow>(
         legacySupabase,
         "daily_reports",
-        "id,reporter_name,report_date,tim,display_date_text,template_id",
+        "id,reporter_name,report_date,tim,display_date_text,template_id,created_at,updated_at",
       );
     }
     for (const r of legReps) {
@@ -379,11 +396,17 @@ export async function scanMediaMigration(
   const discoveredFiles: DiscoveredFile[] = [];
 
   try {
-    const { data: rootFolders, error: rfErr } = await legacySupabase.storage
-      .from("daily-report-proofs")
-      .list("", { limit: 1000 });
+    const rootFolders: Array<{ name: string; id?: string | null; metadata?: any }> = [];
+    for (let offset = 0; ; offset += 1000) {
+      const { data: page, error: rfErr } = await legacySupabase.storage
+        .from("daily-report-proofs")
+        .list("", { limit: 1000, offset });
+      if (rfErr || !Array.isArray(page) || page.length === 0) break;
+      rootFolders.push(...page);
+      if (page.length < 1000) break;
+    }
 
-    if (!rfErr && Array.isArray(rootFolders)) {
+    if (rootFolders.length > 0) {
       // BATCH CONCURRENT SCAN: Telusuri folder {reportId}/{activityId}
       const BATCH_SIZE = 12;
       for (let i = 0; i < rootFolders.length; i += BATCH_SIZE) {
@@ -409,7 +432,7 @@ export async function scanMediaMigration(
             // rf.name adalah reportId
             const { data: actFolders } = await legacySupabase!.storage
               .from("daily-report-proofs")
-              .list(rf.name, { limit: 100 });
+              .list(rf.name, { limit: 1000 });
 
             if (!actFolders) return;
 
@@ -679,13 +702,32 @@ export async function scanMediaMigration(
 
   // 5. Agregasi Kelompok Berdasarkan Laporan (Report Groups) dengan Data Teks Lengkap
   const reportMap = new Map<string, MediaMigrationReportGroup>();
+  const matchedPrimaryReportIds = new Set<string>();
 
   // A. Muat seluruh laporan dari database lama ke dalam reportMap terlebih dahulu
   for (const legRep of legacyReportsMap.values()) {
-    const normName = (legRep.reporter_name || "").trim().toLowerCase();
+    const normName = normalizeReporterName(legRep.reporter_name || "");
     const repKey = `${legRep.report_date}:::${normName}`;
-    const primaryRep = primaryReportsMap.get(legRep.id) || primaryReportsByKey.get(repKey);
+    const sameUserDatePrimaryReports = legRep.report_date
+      ? primaryReportsByKey.get(repKey) || []
+      : [];
+    const primaryRepById = primaryReportsMap.get(legRep.id);
+    const primaryRep = primaryRepById || sameUserDatePrimaryReports[0];
+    const matchedUserDateRows =
+      primaryRepById &&
+      !sameUserDatePrimaryReports.some((item) => item.id === primaryRepById.id) &&
+      primaryRepById.report_date === legRep.report_date
+        ? [primaryRepById, ...sameUserDatePrimaryReports]
+        : sameUserDatePrimaryReports;
+    if (primaryRep?.id) matchedPrimaryReportIds.add(primaryRep.id);
+    matchedUserDateRows.forEach((row) => matchedPrimaryReportIds.add(row.id));
     const isReportInTargetDb = Boolean(primaryRep);
+    const latestPrimaryUpdatedAt = matchedUserDateRows.reduce<string | null>((latest, row) => {
+      const ts = row.updated_at || row.created_at || null;
+      if (!ts) return latest;
+      if (!latest || ts > latest) return ts;
+      return latest;
+    }, null);
 
     const legActs = (legacyActivitiesByReport.get(legRep.id) || []).sort(
       (a, b) => a.activity_order - b.activity_order,
@@ -723,7 +765,12 @@ export async function scanMediaMigration(
       syncedPhotosCount: 0,
       needsMigrationCount: isReportInTargetDb ? 0 : 1,
       totalBytes: 0,
+      lastEditedAt: legRep.updated_at || legRep.created_at || null,
+      dbPresence: isReportInTargetDb ? "both" : "only_legacy",
       isReportInTargetDb,
+      hasSameUserDateInTargetDb: matchedUserDateRows.length > 0,
+      targetDbSameUserDateCount: matchedUserDateRows.length,
+      targetDbMatchedReportUpdatedAt: latestPrimaryUpdatedAt,
       isReportFullySynced: false,
       items: [],
       activities: reportActivities,
@@ -739,11 +786,30 @@ export async function scanMediaMigration(
 
       if (!group) {
         // Fallback jika ada file di storage yang reportId nya tidak ada di tabel daily_reports legacy
-        const normName = (it.userRel.userName || "").trim().toLowerCase();
+        const normName = normalizeReporterName(it.userRel.userName || "");
         const repKey = `${it.userRel.reportDate}:::${normName}`;
-        const primaryRep =
-          primaryReportsMap.get(repId) ||
-          (it.userRel.reportDate ? primaryReportsByKey.get(repKey) : null);
+        const sameUserDatePrimaryReports = it.userRel.reportDate
+          ? primaryReportsByKey.get(repKey) || []
+          : [];
+        const primaryRepById = primaryReportsMap.get(repId);
+        const primaryRep = primaryRepById || sameUserDatePrimaryReports[0];
+        const matchedUserDateRows =
+          primaryRepById &&
+          !sameUserDatePrimaryReports.some((item) => item.id === primaryRepById.id) &&
+          (!it.userRel.reportDate || primaryRepById.report_date === it.userRel.reportDate)
+            ? [primaryRepById, ...sameUserDatePrimaryReports]
+            : sameUserDatePrimaryReports;
+        const latestPrimaryUpdatedAt = matchedUserDateRows.reduce<string | null>((latest, row) => {
+          const ts = row.updated_at || row.created_at || null;
+          if (!ts) return latest;
+          if (!latest || ts > latest) return ts;
+          return latest;
+        }, null);
+        const cleanPath = sanitizeCleanPath(it.storagePath, "daily-report-proofs");
+        const fallbackPhotoMeta = legacyPhotosMap.get(cleanPath) || primaryPhotosByPath.get(cleanPath);
+
+        if (primaryRep?.id) matchedPrimaryReportIds.add(primaryRep.id);
+        matchedUserDateRows.forEach((row) => matchedPrimaryReportIds.add(row.id));
 
         group = {
           reportId: repId,
@@ -758,7 +824,12 @@ export async function scanMediaMigration(
           syncedPhotosCount: 0,
           needsMigrationCount: 0,
           totalBytes: 0,
+          lastEditedAt: fallbackPhotoMeta?.created_at || null,
+          dbPresence: primaryRep ? "both" : "only_legacy",
           isReportInTargetDb: Boolean(primaryRep),
+          hasSameUserDateInTargetDb: matchedUserDateRows.length > 0,
+          targetDbSameUserDateCount: matchedUserDateRows.length,
+          targetDbMatchedReportUpdatedAt: latestPrimaryUpdatedAt,
           isReportFullySynced: false,
           items: [],
           activities: [],
@@ -801,6 +872,84 @@ export async function scanMediaMigration(
     if (!group.isReportFullySynced && group.needsMigrationCount === 0) {
       group.needsMigrationCount = 1;
     }
+  }
+
+  // D. Tambahkan laporan yang HANYA ada di DB Baru (untuk visibilitas & filter DB Baru vs DB Lama)
+  for (const priRep of primaryReportsMap.values()) {
+    if (matchedPrimaryReportIds.has(priRep.id)) continue;
+
+    const priActs = (primaryActivitiesByReport.get(priRep.id) || []).sort(
+      (a, b) => a.activity_order - b.activity_order,
+    );
+    const priItems: MediaMigrationItem[] = [];
+    const priActivities: MediaMigrationReportActivity[] = priActs.map((act) => {
+      const actPhotos = primaryPhotosByActivity.get(act.id) || [];
+      actPhotos.forEach((p) => {
+        const cleanPath = p.storage_path
+          ? sanitizeCleanPath(p.storage_path, "daily-report-proofs")
+          : "";
+        priItems.push({
+          id: p.id,
+          bucketId: "daily-report-proofs",
+          storagePath: cleanPath,
+          originalFileName: p.original_file_name || cleanPath.split("/").pop() || "photo.jpg",
+          fileSize: 0,
+          mimeType: "image/jpeg",
+          kind: "report_photo",
+          userRel: {
+            userId: priRep.reporter_directory_id || null,
+            userName: priRep.reporter_name || "Petugas",
+            reportId: priRep.id,
+            reportDate: priRep.report_date || null,
+            tim: priRep.tim || null,
+            activityId: act.id,
+            activityOrder: act.activity_order,
+            activityDescription: act.activity_description || null,
+          },
+          status: "already_synced",
+          sourceUrl: p.public_url || "",
+          targetUrl: p.public_url || "",
+          isAlreadyInTargetStorage: true,
+          isAlreadyInTargetDb: true,
+        });
+      });
+
+      return {
+        id: act.id,
+        reportId: priRep.id,
+        activityOrder: act.activity_order,
+        activityDescription: act.activity_description || "Aktivitas Dokumentasi",
+        startTimeText: act.start_time_text || "08:00",
+        endTimeText: act.end_time_text || "16:00",
+        photosCount: actPhotos.length,
+        isSynced: true,
+      };
+    });
+
+    reportMap.set(priRep.id, {
+      reportId: priRep.id,
+      reporterName: priRep.reporter_name || "Petugas",
+      userId: priRep.reporter_directory_id || null,
+      reportDate: priRep.report_date || null,
+      tim: priRep.tim || null,
+      displayDateText: priRep.display_date_text || priRep.report_date || null,
+      templateId: priRep.template_id || null,
+      activitiesCount: priActs.length,
+      totalPhotos: priItems.length,
+      syncedPhotosCount: priItems.length,
+      needsMigrationCount: 0,
+      totalBytes: 0,
+      lastEditedAt: priRep.updated_at || priRep.created_at || null,
+      dbPresence: "only_primary",
+      isReportInTargetDb: true,
+      hasSameUserDateInTargetDb: true,
+      targetDbSameUserDateCount: 1,
+      targetDbMatchedReportUpdatedAt: priRep.updated_at || priRep.created_at || null,
+      isReportFullySynced: true,
+      items: priItems,
+      activities: priActivities,
+      legacyReportData: null,
+    });
   }
 
   const reportGroups = Array.from(reportMap.values()).sort((a, b) => {
@@ -918,7 +1067,11 @@ export async function executeMediaMigration(
     throw new Error("Koneksi Supabase lama atau baru belum siap.");
   }
 
-  // Filter items based on options
+  const selectedReportIdSet = options.selectedReportIds
+    ? new Set(options.selectedReportIds)
+    : null;
+
+  // Filter items based on options (strictly scoped when selectedReportIds is provided)
   const filteredItems = items.filter((it) => {
     if (options.selectedBucketIds && options.selectedBucketIds.length > 0) {
       if (!options.selectedBucketIds.includes(it.bucketId)) return false;
@@ -927,16 +1080,16 @@ export async function executeMediaMigration(
       const userKey = it.userRel.userId || it.userRel.userName;
       if (!options.selectedUserIds.includes(userKey)) return false;
     }
-    if (options.selectedReportIds && options.selectedReportIds.length > 0) {
-      if (it.userRel.reportId && !options.selectedReportIds.includes(it.userRel.reportId)) {
+    if (selectedReportIdSet) {
+      if (!it.userRel.reportId || !selectedReportIdSet.has(it.userRel.reportId)) {
         return false;
       }
     }
-    if (options.startDate && it.userRel.reportDate) {
-      if (it.userRel.reportDate < options.startDate) return false;
+    if (options.startDate) {
+      if (!it.userRel.reportDate || it.userRel.reportDate < options.startDate) return false;
     }
-    if (options.endDate && it.userRel.reportDate) {
-      if (it.userRel.reportDate > options.endDate) return false;
+    if (options.endDate) {
+      if (!it.userRel.reportDate || it.userRel.reportDate > options.endDate) return false;
     }
     if (options.skipAlreadySynced !== false && it.status === "already_synced") {
       return false;
@@ -947,21 +1100,28 @@ export async function executeMediaMigration(
     return true;
   });
 
-  const selectedReportIdSet =
-    options.selectedReportIds && options.selectedReportIds.length > 0
-      ? new Set(options.selectedReportIds)
-      : null;
-
-  // Filter target report groups if provided
+  // Filter target report groups if provided (strictly exclude primary-only & unselected)
   const targetReportGroups = (options.reportGroups || []).filter((rg) => {
+    if (rg.dbPresence === "only_primary") return false;
     if (selectedReportIdSet && !selectedReportIdSet.has(rg.reportId)) return false;
-    if (options.startDate && rg.reportDate && rg.reportDate < options.startDate) return false;
-    if (options.endDate && rg.reportDate && rg.reportDate > options.endDate) return false;
+    if (options.onlyWithMedia && rg.totalPhotos === 0) return false;
+    if (options.startDate && (!rg.reportDate || rg.reportDate < options.startDate)) return false;
+    if (options.endDate && (!rg.reportDate || rg.reportDate > options.endDate)) return false;
     if (options.skipAlreadySynced !== false && rg.isReportFullySynced) return false;
     return true;
   });
 
-  const totalItems = filteredItems.length + targetReportGroups.length;
+  const isOverwriteMode = options.skipAlreadySynced === false;
+  const stageAReportIds = new Set(targetReportGroups.map((rg) => rg.reportId));
+  const stageAPhotoPaths = new Set(
+    targetReportGroups.flatMap((rg) => rg.items.map((it) => it.storagePath)),
+  );
+  const precomputedRemainingCount = filteredItems.filter(
+    (it) =>
+      !stageAPhotoPaths.has(it.storagePath) &&
+      (!it.userRel.reportId || !stageAReportIds.has(it.userRel.reportId)),
+  ).length;
+  const totalItems = targetReportGroups.length + precomputedRemainingCount;
 
   if (totalItems === 0) {
     return {
@@ -991,25 +1151,6 @@ export async function executeMediaMigration(
     }
   }
 
-  // 1. Aktifkan allow_any_report_date pada app_settings di Supabase baru
-  // Ini krusial agar trigger sync_daily_report_fields() dan policy RLS tidak memblokir laporan tanggal lampau
-  try {
-    await supabase.from("app_settings").upsert(
-      {
-        key: "report_rules",
-        value: {
-          allow_any_report_date: true,
-          max_photos_per_activity: 10,
-          system_start_date: "2020-01-01",
-        },
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "key" },
-    );
-  } catch (err) {
-    console.warn("Gagal menyetel aturan allow_any_report_date di app_settings:", err);
-  }
-
   let completedItems = 0;
   let successCount = 0;
   let alreadySyncedCount = 0;
@@ -1017,27 +1158,46 @@ export async function executeMediaMigration(
   let transferredBytes = 0;
   let migratedReportsCount = 0;
   let migratedActivitiesCount = 0;
+  let insertedNewReportsCount = 0;
+  let updatedExistingReportsCount = 0;
+  let keptExistingReportsCount = 0;
+  let failedReportsCount = 0;
+  let syncedReportPhotosCount = 0;
+  let syncedTeamSignaturesCount = 0;
+  let syncedApproverSignaturesCount = 0;
+  const migratedReportsSample: string[] = [];
+  const failedReportsSample: string[] = [];
   const errors: Array<{ path: string; error: string }> = [];
 
   // Memory caches to avoid duplicate DB checks in a single migration run
-  const verifiedUsers = new Map<string, string>(); // name.toLowerCase() -> userId
+  const verifiedUsers = new Map<string, string>(); // normalizedName -> userId
   const reportIdMap = new Map<string, string>(); // legacyReportId -> targetReportId
+  const handledReportIdsInStageA = new Set<string>();
   const usedOrdersByReport = new Map<string, Set<number>>();
   const processedPhotoPaths = new Set<string>();
+  const reportStates: Record<string, MediaMigrationExecutionStepState> = {};
+  const activityStates: Record<string, MediaMigrationExecutionStepState> = {};
+
+  for (const rg of targetReportGroups) {
+    reportStates[rg.reportId] = "pending";
+    for (const act of rg.activities || []) {
+      activityStates[act.id] = act.isSynced && !isOverwriteMode ? "done" : "pending";
+    }
+  }
 
   // Pre-seed known users from target DB
   const { data: existingUsers } = await supabase.from("reporter_directory").select("id, full_name");
   if (existingUsers) {
     for (const u of existingUsers) {
       if (u.full_name) {
-        verifiedUsers.set(u.full_name.trim().toLowerCase(), u.id);
+        verifiedUsers.set(normalizeReporterName(u.full_name), u.id);
       }
     }
   }
 
   // Helper resolving user directory ID
   async function resolveTargetUserId(name: string, fallbackId?: string | null): Promise<string | null> {
-    const norm = (name || "").trim().toLowerCase();
+    const norm = normalizeReporterName(name || "");
     if (!norm || norm === "petugas tidak terdata") return null;
     if (verifiedUsers.has(norm)) return verifiedUsers.get(norm)!;
 
@@ -1072,6 +1232,10 @@ export async function executeMediaMigration(
     const totalReports = targetReportGroups.length;
     onProgress?.({
       phase: "migrating",
+      reportStates: { ...reportStates },
+      activityStates: { ...activityStates },
+      migratedReportsCount,
+      migratedActivitiesCount,
       completedItems: 0,
       totalItems,
       transferredBytes: 0,
@@ -1098,14 +1262,22 @@ export async function executeMediaMigration(
     for (let rIdx = 0; rIdx < targetReportGroups.length; rIdx++) {
       options.signal?.throwIfAborted();
       const repGroup = targetReportGroups[rIdx];
+      handledReportIdsInStageA.add(repGroup.reportId);
+      reportStates[repGroup.reportId] = "migrating";
 
       onProgress?.({
         phase: "migrating",
-        completedItems: rIdx,
+        currentReportId: repGroup.reportId,
+        currentReporterName: repGroup.reporterName,
+        reportStates: { ...reportStates },
+        activityStates: { ...activityStates },
+        migratedReportsCount,
+        migratedActivitiesCount,
+        completedItems,
         totalItems,
         transferredBytes,
         totalBytes: 0,
-        percent: Math.round((rIdx / totalItems) * 100),
+        percent: Math.round((completedItems / totalItems) * 100),
         statusText: `Memproses Laporan (${rIdx + 1}/${totalReports}): ${repGroup.reportDate} - ${repGroup.reporterName}`,
         logMessage: `[PROSES LAPORAN] Memeriksa data laporan ${repGroup.reportDate} [${repGroup.reporterName}]`,
       });
@@ -1157,42 +1329,47 @@ export async function executeMediaMigration(
             : null;
 
         if (targetReportId) {
-          // Laporan sudah ada di DB Target: Perbarui field teks lengkap jika sebelumnya kosong/placeholder
-          const updatePayload: any = {
-            display_date_text: legacyRep.display_date_text || repDate,
-            tim: legacyRep.tim || repGroup.tim || "TRC",
-            template_id: safeTemplateId,
-            template_approver_coordinator_id: safeCoordinatorId,
-            approver_coordinator_name: legacyRep.approver_coordinator_name || null,
-            approver_coordinator_nip: legacyRep.approver_coordinator_nip || null,
-            template_approver_division_head_id: safeDivisionHeadId,
-            approver_division_head_name: legacyRep.approver_division_head_name || null,
-            approver_division_head_title: legacyRep.approver_division_head_title || null,
-            approver_division_head_nip: legacyRep.approver_division_head_nip || null,
-            updated_at: legacyRep.updated_at || new Date().toISOString(),
-            updated_by_role: legacyRep.updated_by_role || "admin",
-            updated_by_label: legacyRep.updated_by_label || "Migrasi Lengkap",
-          };
-          if (targetUserId) {
-            updatePayload.reporter_directory_id = targetUserId;
-          }
+          if (isOverwriteMode) {
+            updatedExistingReportsCount += 1;
+            // Mode timpa ulang eksplisit: perbarui metadata laporan pada DB Target
+            const updatePayload: any = {
+              display_date_text: legacyRep.display_date_text || repDate,
+              tim: legacyRep.tim || repGroup.tim || "TRC",
+              template_id: safeTemplateId,
+              template_approver_coordinator_id: safeCoordinatorId,
+              approver_coordinator_name: legacyRep.approver_coordinator_name || null,
+              approver_coordinator_nip: legacyRep.approver_coordinator_nip || null,
+              template_approver_division_head_id: safeDivisionHeadId,
+              approver_division_head_name: legacyRep.approver_division_head_name || null,
+              approver_division_head_title: legacyRep.approver_division_head_title || null,
+              approver_division_head_nip: legacyRep.approver_division_head_nip || null,
+              updated_at: legacyRep.updated_at || new Date().toISOString(),
+              updated_by_role: legacyRep.updated_by_role || "admin",
+              updated_by_label: legacyRep.updated_by_label || "Migrasi Lengkap",
+            };
+            if (targetUserId) {
+              updatePayload.reporter_directory_id = targetUserId;
+            }
 
-          let { error: updErr } = await supabase
-            .from("daily_reports")
-            .update(updatePayload)
-            .eq("id", targetReportId);
+            let { error: updErr } = await supabase
+              .from("daily_reports")
+              .update(updatePayload)
+              .eq("id", targetReportId);
 
-          if (updErr && (updErr.code === "23503" || updErr.message?.includes("foreign key constraint"))) {
-            updatePayload.template_id = null;
-            updatePayload.template_approver_coordinator_id = null;
-            updatePayload.template_approver_division_head_id = null;
-            const retryFk = await supabase.from("daily_reports").update(updatePayload).eq("id", targetReportId);
-            updErr = retryFk.error;
-          }
+            if (updErr && (updErr.code === "23503" || updErr.message?.includes("foreign key constraint"))) {
+              updatePayload.template_id = null;
+              updatePayload.template_approver_coordinator_id = null;
+              updatePayload.template_approver_division_head_id = null;
+              const retryFk = await supabase.from("daily_reports").update(updatePayload).eq("id", targetReportId);
+              updErr = retryFk.error;
+            }
 
-          if (updErr && updatePayload.reporter_directory_id) {
-            delete updatePayload.reporter_directory_id;
-            await supabase.from("daily_reports").update(updatePayload).eq("id", targetReportId);
+            if (updErr && updatePayload.reporter_directory_id) {
+              delete updatePayload.reporter_directory_id;
+              await supabase.from("daily_reports").update(updatePayload).eq("id", targetReportId);
+            }
+          } else {
+            keptExistingReportsCount += 1;
           }
 
           onProgress?.({
@@ -1202,8 +1379,12 @@ export async function executeMediaMigration(
             transferredBytes,
             totalBytes: 0,
             percent: Math.round((rIdx / totalItems) * 100),
-            statusText: `Laporan sudah ada, teks diperbarui: ${repDate} - ${repName}`,
-            logMessage: `[DEDUP LAPORAN] Laporan ${repDate} (${repName}) terhubung ke ID [${targetReportId}]. Data teks lengkap diperbarui.`,
+            statusText: isOverwriteMode
+              ? `Laporan sudah ada, teks diperbarui: ${repDate} - ${repName}`
+              : `Laporan sudah ada di DB Baru (dipertahankan): ${repDate} - ${repName}`,
+            logMessage: isOverwriteMode
+              ? `[OVERWRITE LAPORAN] Laporan ${repDate} (${repName}) pada ID [${targetReportId}] ditimpa ulang.`
+              : `[DEDUP LAPORAN] Laporan ${repDate} (${repName}) sudah ada pada ID [${targetReportId}]. Data induk dipertahankan, hanya melengkapi item yang kurang.`,
           });
         } else {
           // Laporan baru: Simpan seluruh baris lengkap
@@ -1259,6 +1440,7 @@ export async function executeMediaMigration(
             throw new Error(`Gagal menyimpan laporan [${repGroup.reportId}]: ${insErr.message}`);
           }
 
+          insertedNewReportsCount += 1;
           onProgress?.({
             phase: "migrating",
             completedItems: rIdx,
@@ -1289,6 +1471,24 @@ export async function executeMediaMigration(
           repGroup.activities && repGroup.activities.length > 0 ? repGroup.activities : [];
 
         for (const act of activitiesToMigrate) {
+          activityStates[act.id] = "migrating";
+          onProgress?.({
+            phase: "migrating",
+            currentReportId: repGroup.reportId,
+            currentReporterName: repGroup.reporterName,
+            currentActivityId: act.id,
+            reportStates: { ...reportStates },
+            activityStates: { ...activityStates },
+            migratedReportsCount,
+            migratedActivitiesCount,
+            completedItems,
+            totalItems,
+            transferredBytes,
+            totalBytes: 0,
+            percent: Math.round((completedItems / totalItems) * 100),
+            statusText: `Menyinkronkan Aktivitas #${act.activityOrder}: ${repDate} - ${repName}`,
+          });
+
           let targetActId: string | null = null;
 
           // Cek apakah aktivitas ini sudah ada di target
@@ -1301,15 +1501,17 @@ export async function executeMediaMigration(
 
           if (matchedAct) {
             targetActId = matchedAct.id;
-            // Perbarui deskripsi teks dan jam aktivitas jika perlu
-            await supabase
-              .from("daily_report_activities")
-              .update({
-                activity_description: act.activityDescription,
-                start_time_text: act.startTimeText || "08:00",
-                end_time_text: act.endTimeText || "16:00",
-              })
-              .eq("id", targetActId);
+            if (isOverwriteMode) {
+              // Hanya timpa deskripsi teks & jam aktivitas saat mode overwrite eksplisit aktif
+              await supabase
+                .from("daily_report_activities")
+                .update({
+                  activity_description: act.activityDescription,
+                  start_time_text: act.startTimeText || "08:00",
+                  end_time_text: act.endTimeText || "16:00",
+                })
+                .eq("id", targetActId);
+            }
           } else {
             // Tentukan urutan aman yang belum terpakai
             let safeOrder = act.activityOrder || 1;
@@ -1348,6 +1550,14 @@ export async function executeMediaMigration(
           if (targetActId) {
             activityIdMap.set(act.id, targetActId);
           }
+          const actHasPendingPhotos = repGroup.items.some(
+            (p) =>
+              p.userRel.activityId === act.id &&
+              (isOverwriteMode || !p.isAlreadyInTargetDb || !p.isAlreadyInTargetStorage),
+          );
+          if (!actHasPendingPhotos) {
+            activityStates[act.id] = "done";
+          }
           migratedActivitiesCount += 1;
         }
 
@@ -1355,6 +1565,35 @@ export async function executeMediaMigration(
         for (const photoItem of repGroup.items) {
           options.signal?.throwIfAborted();
           processedPhotoPaths.add(photoItem.storagePath);
+
+          if (!isOverwriteMode && photoItem.isAlreadyInTargetDb && photoItem.isAlreadyInTargetStorage) {
+            alreadySyncedCount += 1;
+            if (photoItem.userRel.activityId) {
+              activityStates[photoItem.userRel.activityId] = "done";
+            }
+            continue;
+          }
+
+          if (photoItem.userRel.activityId) {
+            activityStates[photoItem.userRel.activityId] = "migrating";
+            onProgress?.({
+              phase: "migrating",
+              currentItem: photoItem,
+              currentReportId: repGroup.reportId,
+              currentReporterName: repGroup.reporterName,
+              currentActivityId: photoItem.userRel.activityId,
+              reportStates: { ...reportStates },
+              activityStates: { ...activityStates },
+              migratedReportsCount,
+              migratedActivitiesCount,
+              completedItems,
+              totalItems,
+              transferredBytes,
+              totalBytes: 0,
+              percent: Math.round((completedItems / totalItems) * 100),
+              statusText: `Mengunggah foto ${photoItem.originalFileName} (${repDate} - ${repName})`,
+            });
+          }
 
           const targetActId =
             (photoItem.userRel.activityId ? activityIdMap.get(photoItem.userRel.activityId) : null) ||
@@ -1437,13 +1676,32 @@ export async function executeMediaMigration(
           photoItem.targetUrl = targetPublicUrl;
           photoItem.isAlreadyInTargetStorage = true;
           photoItem.isAlreadyInTargetDb = true;
+          if (photoItem.userRel.activityId) {
+            activityStates[photoItem.userRel.activityId] = "done";
+          }
           successCount += 1;
+          syncedReportPhotosCount += 1;
         }
 
+        reportStates[repGroup.reportId] = "done";
+        for (const act of activitiesToMigrate) {
+          activityStates[act.id] = "done";
+        }
         completedItems += 1;
+        if (migratedReportsSample.length < 25) {
+          migratedReportsSample.push(
+            `${repDate} - ${repName} (${activitiesToMigrate.length} akt, ${repGroup.totalPhotos} foto)`,
+          );
+        }
 
         onProgress?.({
           phase: "migrating",
+          currentReportId: repGroup.reportId,
+          currentReporterName: repGroup.reporterName,
+          reportStates: { ...reportStates },
+          activityStates: { ...activityStates },
+          migratedReportsCount,
+          migratedActivitiesCount,
           completedItems,
           totalItems,
           transferredBytes,
@@ -1454,15 +1712,32 @@ export async function executeMediaMigration(
         });
       } catch (err: any) {
         failedCount += 1;
+        failedReportsCount += 1;
+        reportStates[repGroup.reportId] = "failed";
+        if (failedReportsSample.length < 15) {
+          failedReportsSample.push(`${repGroup.reportDate} - ${repGroup.reporterName}: ${err?.message || String(err)}`);
+        }
+        for (const act of repGroup.activities || []) {
+          if (activityStates[act.id] !== "done") {
+            activityStates[act.id] = "failed";
+          }
+        }
+        completedItems += 1;
         const msg = err?.message || String(err);
         errors.push({ path: repGroup.reportId, error: msg });
         onProgress?.({
           phase: "migrating",
-          completedItems: completedItems + 1,
+          currentReportId: repGroup.reportId,
+          currentReporterName: repGroup.reporterName,
+          reportStates: { ...reportStates },
+          activityStates: { ...activityStates },
+          migratedReportsCount,
+          migratedActivitiesCount,
+          completedItems,
           totalItems,
           transferredBytes,
           totalBytes: 0,
-          percent: Math.round(((completedItems + 1) / totalItems) * 100),
+          percent: Math.round((completedItems / totalItems) * 100),
           statusText: `Gagal memigrasi laporan ${repGroup.reportDate}: ${msg}`,
           logMessage: `[ERROR LAPORAN] ${repGroup.reportDate} [${repGroup.reporterName}]: ${msg}`,
         });
@@ -1473,9 +1748,15 @@ export async function executeMediaMigration(
   }
 
   // -----------------------------------------------------------------------
-  // TAHAP B: PROSES MEDIA STANDALONE LAINNYA (TANDA TANGAN & MEDIA YANG BELUM TERPROSES)
+  // TAHAP B: PROSES MEDIA STANDALONE LAINNYA (HANYA YANG TIDAK TERMASUK TAHAP A)
   // -----------------------------------------------------------------------
-  const remainingItems = filteredItems.filter((it) => !processedPhotoPaths.has(it.storagePath));
+  const remainingItems = filteredItems.filter((it) => {
+    if (processedPhotoPaths.has(it.storagePath)) return false;
+    if (it.userRel.reportId && handledReportIdsInStageA.has(it.userRel.reportId)) {
+      return false;
+    }
+    return true;
+  });
 
   for (let i = 0; i < remainingItems.length; i++) {
     options.signal?.throwIfAborted();
@@ -1645,6 +1926,9 @@ export async function executeMediaMigration(
       item.isAlreadyInTargetStorage = true;
       item.isAlreadyInTargetDb = true;
       successCount += 1;
+      if (item.kind === "report_photo") syncedReportPhotosCount += 1;
+      else if (item.kind === "team_signature") syncedTeamSignaturesCount += 1;
+      else if (item.kind === "approver_signature") syncedApproverSignaturesCount += 1;
     } catch (err: any) {
       failedCount += 1;
       const msg = err?.message || String(err);
@@ -1658,8 +1942,41 @@ export async function executeMediaMigration(
   invalidateMediaReferences();
 
   const grandTotal = successCount + migratedReportsCount;
+  await recordAuditEvent({
+    category: "privilege",
+    event: "migration.media.execute",
+    title: "Migrasi laporan & media dijalankan",
+    actionType: "update",
+    targetDb: "primary",
+    targetLabel: `${migratedReportsCount} laporan · ${migratedActivitiesCount} aktivitas · ${successCount} media`,
+    summary: `Migrasi laporan & media (${isOverwriteMode ? "Timpa" : "Lengkapi"}): ${migratedReportsCount}/${targetReportGroups.length} laporan tertulis (${insertedNewReportsCount} baru, ${updatedExistingReportsCount} diperbarui, ${keptExistingReportsCount} induk dipertahankan), ${migratedActivitiesCount} aktivitas, ${successCount} berkas media (${Math.round(transferredBytes / 1024)} KB)${failedCount > 0 ? `, ${failedCount} gagal` : ""}`,
+    details: {
+      overwriteMode: isOverwriteMode,
+      selectedReportsCount: targetReportGroups.length,
+      writtenReportsCount: migratedReportsCount,
+      insertedNewReportsCount,
+      updatedExistingReportsCount,
+      keptExistingReportsCount,
+      failedReportsCount,
+      writtenActivitiesCount: migratedActivitiesCount,
+      syncedMediaFilesCount: successCount,
+      syncedReportPhotosCount,
+      syncedTeamSignaturesCount,
+      syncedApproverSignaturesCount,
+      alreadySyncedCount,
+      failedCount,
+      transferredKB: Math.round(transferredBytes / 1024),
+      migratedReportsSample,
+      failedSample: failedReportsSample.length > 0 ? failedReportsSample : errors.slice(0, 10).map((e) => `${e.path}: ${e.error}`),
+    },
+  });
+
   onProgress?.({
     phase: "done",
+    reportStates: { ...reportStates },
+    activityStates: { ...activityStates },
+    migratedReportsCount,
+    migratedActivitiesCount,
     completedItems: grandTotal,
     totalItems: grandTotal,
     transferredBytes,

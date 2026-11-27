@@ -6,6 +6,7 @@ import {
   getClientForUrl,
 } from "./supabase";
 import type { Report } from "../types/report";
+import { recordAuditEvent } from "./audit-log-service";
 
 export const PROOF_BUCKET = "daily-report-proofs";
 
@@ -445,6 +446,28 @@ namun relasi 100% dari ke-${totalReferences} aktivitas tetap tercatat lengkap di
   // Simpan ke komputer pengguna
   saveAs(zipBlob, zipFileName);
 
+  await recordAuditEvent({
+    category: "privilege",
+    event: "backup.archive.photo_zip",
+    title: "Arsip ZIP foto dokumentasi diunduh",
+    actionType: "export",
+    targetDb: "both",
+    targetLabel: zipFileName,
+    summary: `Arsip ZIP "${zipFileName}" diunduh: ${successfulUniqueItems.length}/${totalUnique} file unik (${Math.round(zipBlob.size / 1024)} KB) dari ${relevantReports.length} laporan${failedDetails.length > 0 ? `, ${failedDetails.length} gagal` : ""}`,
+    details: {
+      zipFileName,
+      zipSizeKB: Math.round(zipBlob.size / 1024),
+      totalUniqueFiles: totalUnique,
+      downloadedCount: successfulUniqueItems.length,
+      failedCount: failedDetails.length,
+      totalReferences,
+      duplicatesCount,
+      reportsCount: relevantReports.length,
+      filter: filter || "semua",
+      failedSample: failedDetails.slice(0, 10).map((f) => `${f.item.storagePath}: ${f.reason}`),
+    },
+  });
+
   onProgress?.({
     current: totalUnique,
     total: totalUnique,
@@ -557,6 +580,24 @@ export async function prunePhotosFromSupabaseStorage(
     deletedCount += chunk.length;
 
     onProgress?.(Math.min(i + chunk.length, uniquePaths.length), uniquePaths.length);
+  }
+
+  if (deletedCount > 0) {
+    await recordAuditEvent({
+      category: "privilege",
+      event: "media.storage.prune",
+      title: "Pembersihan file foto storage",
+      actionType: "delete",
+      targetDb: "both",
+      targetLabel: `${deletedCount} file foto`,
+      summary: `Menghapus ${deletedCount}/${uniquePaths.length} berkas foto dari Supabase Storage`,
+      details: {
+        requestedCount: uniquePaths.length,
+        deletedCount,
+        errorsCount: errors.length,
+        sampleDeletedPaths: deletedPaths.slice(0, 15),
+      },
+    });
   }
 
   return {

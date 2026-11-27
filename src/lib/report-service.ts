@@ -17,6 +17,7 @@ import {
   requirePrimarySupabaseClient,
 } from "./supabase";
 import { logSafeError, logSafeWarn } from "./logger";
+import { getEffectiveReportActor, getAuditActorHint, recordAuditEvent } from "./audit-log-service";
 import { mapReportRow } from "./report-mappers";
 import {
   formatReporterNameForDatabase,
@@ -935,7 +936,24 @@ export async function saveNotificationSettingsToDatabase(
     throw error;
   }
 
-  return fetchNotificationSettings();
+  const updated = await fetchNotificationSettings();
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.notifications.update",
+    title: "Pengaturan notifikasi diperbarui",
+    actionType: "update",
+    targetLabel: "Notifikasi sistem",
+    after: {
+      showAdminSoundSettings: updated.showAdminSoundSettings,
+      disableSoundResponsesForAllUsers: updated.disableSoundResponsesForAllUsers,
+      successMode: updated.success.mode,
+      successFile: updated.success.specificFile || "default",
+      failMode: updated.fail.mode,
+      failFile: updated.fail.specificFile || "default",
+    },
+    summary: `Notifikasi suara ${updated.disableSoundResponsesForAllUsers ? "dinonaktifkan untuk semua pengguna" : "aktif"} (sukses: ${updated.success.mode}, gagal: ${updated.fail.mode})`,
+  });
+  return updated;
 }
 
 async function fetchAdminProfile(userId: string) {
@@ -1110,6 +1128,24 @@ export async function signInAdminAccount(email: string, password: string) {
   try {
     const profile = await fetchAdminProfile(data.session.user.id);
 
+    await recordAuditEvent({
+      category: "privilege",
+      event: "admin.login",
+      title: "Admin masuk sesi",
+      actionType: "update",
+      targetLabel: profile.fullName,
+      summary: `Admin ${profile.fullName} (${profile.role}) masuk ke panel administrator`,
+      details: {
+        email: data.session.user.email || null,
+        role: profile.role,
+      },
+      actor: {
+        role: "admin",
+        label: profile.fullName,
+        adminId: data.session.user.id,
+      },
+    });
+
     return {
       session: data.session,
       user: data.session.user,
@@ -1122,6 +1158,34 @@ export async function signInAdminAccount(email: string, password: string) {
 }
 
 export async function signOutAdminAccount() {
+  const previousHint = getAuditActorHint();
+  let adminLabel = previousHint.role === "admin" ? previousHint.label : "Admin";
+  let adminId = previousHint.role === "admin" ? (previousHint.adminId ?? null) : null;
+
+  if (supabase && !adminId) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.user) {
+        adminId = data.session.user.id;
+        adminLabel = data.session.user.email || adminLabel;
+      }
+    } catch {}
+  }
+
+  await recordAuditEvent({
+    category: "privilege",
+    event: "admin.logout",
+    title: "Admin keluar sesi",
+    actionType: "update",
+    targetLabel: adminLabel,
+    summary: `Admin ${adminLabel} menutup sesi administrator`,
+    actor: {
+      role: "admin",
+      label: adminLabel,
+      adminId,
+    },
+  });
+
   if (supabase) {
     try {
       await supabase.auth.signOut();
@@ -1136,6 +1200,7 @@ export async function signOutAdminAccount() {
 
 export async function saveReportRulesToDatabase(rules: ReportRules) {
   const primaryClient = requirePrimarySupabaseClient();
+  const previousRules = await fetchReportRules().catch(() => null);
 
   const normalizedRules: ReportRules = {
     allowAnyReportDate: rules.allowAnyReportDate ?? false,
@@ -1158,7 +1223,32 @@ export async function saveReportRulesToDatabase(rules: ReportRules) {
     throw error;
   }
 
-  return fetchReportRules();
+  const saved = await fetchReportRules();
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.rules.update",
+    title: "Aturan laporan diperbarui",
+    actionType: "update",
+    targetLabel: "Aturan pengisian & akses",
+    before: previousRules
+      ? {
+          allowAnyReportDate: previousRules.allowAnyReportDate,
+          maxPhotosPerActivity: previousRules.maxPhotosPerActivity,
+          systemStartDate: previousRules.systemStartDate || "—",
+          blockReportActions: previousRules.blockReportActions,
+          reportActionBlockMessage: previousRules.reportActionBlockMessage || "—",
+        }
+      : undefined,
+    after: {
+      allowAnyReportDate: saved.allowAnyReportDate,
+      maxPhotosPerActivity: saved.maxPhotosPerActivity,
+      systemStartDate: saved.systemStartDate || "—",
+      blockReportActions: saved.blockReportActions,
+      reportActionBlockMessage: saved.reportActionBlockMessage || "—",
+    },
+    summary: `Aturan laporan disimpan (maks foto: ${saved.maxPhotosPerActivity}, bebas tanggal: ${saved.allowAnyReportDate ? "Ya" : "Tidak"}, batasi input/edit: ${saved.blockReportActions ? "Ya" : "Tidak"})`,
+  });
+  return saved;
 }
 
 export async function checkReporterNameExists(name: string) {
@@ -1212,16 +1302,22 @@ export async function deleteReportFromDatabase(report: Report) {
 
   // Delete from all databases where this report ID might exist (primary and legacy)
   let deletedAny = false;
+  let deletedFromPrimary = false;
+  let deletedFromLegacy = false;
   let lastError: any = null;
 
   for (const client of clients) {
     try {
-      const { error } = await client
+      const { error, count } = await client
         .from("daily_reports")
-        .delete()
+        .delete({ count: "exact" })
         .eq("id", report.id);
       if (!error) {
-        deletedAny = true;
+        if (count === null || count > 0) {
+          deletedAny = true;
+          if (client === supabase) deletedFromPrimary = true;
+          else deletedFromLegacy = true;
+        }
       } else {
         lastError = error;
       }
@@ -1233,6 +1329,39 @@ export async function deleteReportFromDatabase(report: Report) {
   if (!deletedAny && lastError) {
     throw lastError;
   }
+
+  if (!deletedFromPrimary && !deletedFromLegacy) {
+    return;
+  }
+
+  const targetDb =
+    deletedFromPrimary && deletedFromLegacy
+      ? "both"
+      : deletedFromLegacy || report.databaseAccount === "legacy"
+        ? "legacy"
+        : "primary";
+
+  await recordAuditEvent({
+    category: "privilege",
+    event: "report.delete",
+    title: "Laporan dihapus",
+    actionType: "delete",
+    reportId: null,
+    targetDb,
+    targetLabel: `${report.nama} (${report.reportDate})`,
+    reportMeta: {
+      id: report.id,
+      reporterName: report.nama,
+      reportDate: report.reportDate,
+      tim: report.tim,
+    },
+    summary: `Laporan milik ${report.nama} tanggal ${report.reportDate} (${report.activities.length} aktivitas) dihapus`,
+    details: {
+      deletedReportId: report.id,
+      activitiesCount: report.activities.length,
+      sourceDatabase: report.databaseAccount || "primary",
+    },
+  });
 }
 
 export async function renameReporterDirectoryProfile(
@@ -1240,13 +1369,27 @@ export async function renameReporterDirectoryProfile(
   nextName: string,
 ) {
   const primaryClient = requirePrimarySupabaseClient();
+  const formattedName = formatReporterNameForDatabase(nextName);
   const { error } = await primaryClient.rpc("rename_reporter_directory_profile", {
     reporter_id_input: reporterId,
-    next_full_name_input: formatReporterNameForDatabase(nextName),
+    next_full_name_input: formattedName,
   });
   if (error) {
     throw error;
   }
+
+  await recordAuditEvent({
+    category: "privilege",
+    event: "reporter.rename",
+    title: "Nama petugas diubah admin",
+    actionType: "update",
+    targetLabel: formattedName,
+    after: {
+      reporter_id: reporterId,
+      full_name: formattedName,
+    },
+    summary: `Admin mengubah nama profil petugas (${reporterId.slice(0, 8)}) menjadi ${formattedName}`,
+  });
 }
 
 export async function deleteReporterDirectoryTrace(
@@ -1628,6 +1771,20 @@ export async function deleteReporterDirectoryTrace(
       "Penghapusan gagal: Tidak ada data yang berhasil dihapus dari database. Pastikan sesi admin memiliki izin hak akses.",
     );
   }
+
+  await recordAuditEvent({
+    category: "privilege",
+    event: "reporter.delete_trace",
+    title: "Jejak & laporan petugas dihapus",
+    actionType: "delete",
+    targetDb: "both",
+    targetLabel: reporterName || reporterId,
+    summary: `Admin menghapus seluruh jejak akun dan riwayat laporan milik ${reporterName || reporterId}`,
+    details: {
+      reporterId,
+      reporterName: reporterName || null,
+    },
+  });
 }
 
 export async function authenticateReporter(
@@ -1706,7 +1863,7 @@ export async function authenticateReporter(
           }
         }
 
-        return {
+        const authenticatedProfile: ReporterDirectoryProfile = {
           id: activeRow.id,
           primaryId: client === supabase || activeRow !== row ? activeRow.id : undefined,
           legacyId: client !== supabase ? row.id : undefined,
@@ -1718,6 +1875,27 @@ export async function authenticateReporter(
           isActive: activeRow.is_active,
           password: pass,
         };
+
+        await recordAuditEvent({
+          category: "user",
+          event: "user.login",
+          title: "Petugas login",
+          actionType: "update",
+          targetLabel: authenticatedProfile.fullName,
+          summary: `Petugas ${authenticatedProfile.fullName} login ke aplikasi${unitName ? ` (${unitName})` : ""}`,
+          details: {
+            reporterId: authenticatedProfile.id,
+            unitName,
+            sourceDatabase: client === supabase ? "primary" : "legacy",
+          },
+          actor: {
+            role: "user",
+            label: authenticatedProfile.fullName,
+            userName: authenticatedProfile.fullName,
+          },
+        });
+
+        return authenticatedProfile;
       }
     } catch {
       // try next client
@@ -1745,6 +1923,23 @@ export async function registerReporter(name: string, pass: string): Promise<Repo
     throw new Error("Registrasi gagal.");
   }
   const row = data[0];
+  await recordAuditEvent({
+    category: "user",
+    event: "user.register",
+    title: "Petugas mendaftar akun",
+    actionType: "create",
+    targetLabel: row.full_name,
+    summary: `Akun petugas baru ${row.full_name} terdaftar`,
+    details: {
+      reporterId: row.id,
+    },
+    actor: {
+      role: "user",
+      label: row.full_name,
+      userName: row.full_name,
+    },
+  });
+
   return {
     id: row.id,
     fullName: row.full_name,
@@ -1830,6 +2025,17 @@ export async function updateReporterTeam(
     });
 
     if (!rpcErr) {
+      await recordAuditEvent({
+        category: "user",
+        event: "user.team.update",
+        title: "Tim petugas diperbarui",
+        actionType: "update",
+        targetLabel: options?.fullName || targetId,
+        after: {
+          unit_name: cleanedTeam || "—",
+        },
+        summary: `Tim untuk ${options?.fullName || targetId} diatur ke ${cleanedTeam || "kosong"}`,
+      });
       return { syncedToDb: true };
     }
 
@@ -1841,6 +2047,17 @@ export async function updateReporterTeam(
       .eq("id", targetId);
 
     if (!directErr) {
+      await recordAuditEvent({
+        category: "user",
+        event: "user.team.update",
+        title: "Tim petugas diperbarui",
+        actionType: "update",
+        targetLabel: options?.fullName || targetId,
+        after: {
+          unit_name: cleanedTeam || "—",
+        },
+        summary: `Tim untuk ${options?.fullName || targetId} diatur ke ${cleanedTeam || "kosong"}`,
+      });
       return { syncedToDb: true };
     }
 
@@ -1880,6 +2097,16 @@ export async function updateReporterProfile(
   });
 
   if (!error) {
+    await recordAuditEvent({
+      category: "user",
+      event: "user.profile.update",
+      title: "Profil petugas diperbarui",
+      actionType: "update",
+      targetLabel: nextName,
+      before: options?.oldName ? { full_name: options.oldName } : undefined,
+      after: { full_name: nextName, password_updated: true },
+      summary: `Profil petugas ${options?.oldName ? `${options.oldName} -> ` : ""}${nextName} diperbarui`,
+    });
     return;
   }
 
@@ -1895,6 +2122,17 @@ export async function updateReporterProfile(
   if (directErr) {
     throw error;
   }
+
+  await recordAuditEvent({
+    category: "user",
+    event: "user.profile.update",
+    title: "Profil petugas diperbarui",
+    actionType: "update",
+    targetLabel: nextName,
+    before: options?.oldName ? { full_name: options.oldName } : undefined,
+    after: { full_name: nextName, password_updated: true },
+    summary: `Profil petugas ${options?.oldName ? `${options.oldName} -> ` : ""}${nextName} diperbarui`,
+  });
 }
 
 export async function adminGetReporterPasswords(): Promise<Record<string, string>> {
@@ -1978,6 +2216,7 @@ async function upsertReportRow(
   const resolveTemplateId = (primary: string | null | undefined, fallback: string | null | undefined) =>
     isValidUuid(primary) ? primary : isValidUuid(fallback) ? fallback : null;
 
+  const actor = await getEffectiveReportActor(draft.nama);
   const payload: any = {
     template_id: resolveTemplateId(draft.templateId, existingReport?.templateId),
     reporter_directory_id: reporterDirectoryId,
@@ -1997,10 +2236,12 @@ async function upsertReportRow(
     approver_division_head_name: draft.approverDivisionHead,
     approver_division_head_title: draft.approverDivisionHeadTitle,
     approver_division_head_nip: draft.approverDivisionHeadNip,
-    created_by_role: existingReport?.createdByRole ?? "anonymous",
-    created_by_label: existingReport?.createdByLabel ?? "Pengguna umum",
-    updated_by_role: "anonymous" as const,
-    updated_by_label: "Pengguna umum",
+    created_by_role: existingReport?.createdByRole ?? actor.dbRole,
+    created_by_label: existingReport?.createdByLabel ?? actor.label,
+    ...(existingReport ? {} : { created_by_admin_id: actor.adminId }),
+    updated_by_role: actor.dbRole,
+    updated_by_label: actor.label,
+    updated_by_admin_id: actor.adminId,
   };
 
   // Defensive FK verification: ensure template and approver IDs exist in targetClient

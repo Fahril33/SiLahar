@@ -1,4 +1,5 @@
 import { supabase, legacySupabase } from "./supabase";
+import { recordAuditEvent } from "./audit-log-service";
 import type {
   DatabasePeriodRoutingConfig,
   DatabaseTargetAccount,
@@ -163,4 +164,19 @@ export async function saveDatabasePeriodRouting(
   if (error) {
     throw new Error(`Gagal menyimpan pengaturan routing database: ${error.message}`);
   }
+
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.db_routing.update",
+    title: "Routing periode database diperbarui",
+    actionType: "update",
+    targetLabel: "Routing periode DB",
+    after: {
+      defaultAccount: updatedConfig.defaultAccount,
+      preferPrimaryOnDuplicate: updatedConfig.preferPrimaryOnDuplicate,
+      redirectLegacyPhotoUrls: updatedConfig.redirectLegacyPhotoUrls,
+      activeRulesCount: updatedConfig.rules.filter((r) => r.enabled).length,
+    },
+    summary: `Routing periode database disimpan (default: ${updatedConfig.defaultAccount}, ${updatedConfig.rules.filter((r) => r.enabled).length} aturan aktif)`,
+  });
 }

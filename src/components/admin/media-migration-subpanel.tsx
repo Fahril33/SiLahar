@@ -2,6 +2,8 @@ import { useState, useEffect, useRef, useMemo } from "react";
 import type { AdminSessionState } from "../../types/admin";
 import type {
   MediaMigrationBucketId,
+  MediaMigrationDbPresence,
+  MediaMigrationReportGroup,
   MediaMigrationScanResult,
   MediaMigrationSummaryResult,
   MediaMigrationProgressEvent,
@@ -12,12 +14,16 @@ import {
   executeMediaMigration,
 } from "../../lib/media-migration-service";
 import { formatMediaBytes } from "../../lib/media-utils";
+import { formatWitaDateTime } from "../../lib/time";
 import { askConfirmation, showError, showSuccess } from "../../lib/alerts";
 import { SpinnerIcon } from "./shared";
 
 type ViewMode = "reports" | "files" | "settings";
 type MainTab = "selection" | "progress";
 type PeriodPreset = "all" | "today" | "last_7_days" | "this_month" | "last_month" | "last_30_days" | "custom";
+type ReportDbFilter = "all" | MediaMigrationDbPresence;
+type ReportMediaFilter = "all" | "with_media" | "without_media";
+type ReportSyncFilter = "all" | "needs_migration" | "fully_synced";
 
 function calculatePresetDates(preset: PeriodPreset): { startDate: string; endDate: string } {
   const now = new Date();
@@ -58,6 +64,10 @@ function calculatePresetDates(preset: PeriodPreset): { startDate: string; endDat
   return { startDate: "", endDate: "" };
 }
 
+function normalizeUserKey(name?: string | null): string {
+  return (name || "").trim().toLowerCase();
+}
+
 export function MediaMigrationSubpanel(props: {
   adminSession?: AdminSessionState | null;
   onReloadReports?: () => Promise<void>;
@@ -93,7 +103,12 @@ export function MediaMigrationSubpanel(props: {
   const [startDate, setStartDate] = useState<string>("");
   const [endDate, setEndDate] = useState<string>("");
   const [reportSearchQuery, setReportSearchQuery] = useState("");
-  const [reportFilterStatus, setReportFilterStatus] = useState<"all" | "synced" | "pending">("all");
+  const [reportDbFilter, setReportDbFilter] = useState<ReportDbFilter>("all");
+  const [reportMediaFilter, setReportMediaFilter] = useState<ReportMediaFilter>("all");
+  const [reportSyncFilter, setReportSyncFilter] = useState<ReportSyncFilter>("all");
+  const [selectedFilterUsers, setSelectedFilterUsers] = useState<string[]>([]);
+  const [userFilterOpen, setUserFilterOpen] = useState(false);
+  const [userFilterDropdownQuery, setUserFilterDropdownQuery] = useState("");
   const [tableFilterStatus, setTableFilterStatus] = useState<string>("all");
   const [tableSearchQuery, setTableSearchQuery] = useState("");
   const [userSearchQuery, setUserSearchQuery] = useState("");
@@ -103,10 +118,25 @@ export function MediaMigrationSubpanel(props: {
 
   // Progress & Logs
   const [progress, setProgress] = useState<MediaMigrationProgressEvent | null>(null);
+  const [executionProgress, setExecutionProgress] = useState<MediaMigrationProgressEvent | null>(null);
+  const [activeMigrationQueue, setActiveMigrationQueue] = useState<MediaMigrationReportGroup[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
   const [migrationResult, setMigrationResult] = useState<MediaMigrationSummaryResult | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const userFilterRef = useRef<HTMLDivElement | null>(null);
+
+  // Close user multiselect dropdown on click outside
+  useEffect(() => {
+    if (!userFilterOpen) return;
+    function handleOutsideClick(event: MouseEvent) {
+      if (userFilterRef.current && !userFilterRef.current.contains(event.target as Node)) {
+        setUserFilterOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, [userFilterOpen]);
 
   // Auto-scroll logs
   useEffect(() => {
@@ -143,10 +173,12 @@ export function MediaMigrationSubpanel(props: {
 
       setScanResult(res);
 
-      // Default select all reports & users
+      // Default select migratable reports matching active structured filters
       const initialReports: Record<string, boolean> = {};
       (res.reportGroups || []).forEach((r) => {
-        initialReports[r.reportId] = true;
+        if (matchesReportStructuredFilters(r)) {
+          initialReports[r.reportId] = true;
+        }
       });
       setSelectedReportIds(initialReports);
 
@@ -167,21 +199,175 @@ export function MediaMigrationSubpanel(props: {
     void performScan();
   }, []);
 
+  function matchesReportStructuredFilters(
+    rep: MediaMigrationReportGroup,
+    overrides?: {
+      users?: string[];
+      dbFilter?: ReportDbFilter;
+      mediaFilter?: ReportMediaFilter;
+      syncFilter?: ReportSyncFilter;
+      rangeStart?: string;
+      rangeEnd?: string;
+    },
+  ): boolean {
+    const dbFilter = overrides?.dbFilter ?? reportDbFilter;
+    const mediaFilter = overrides?.mediaFilter ?? reportMediaFilter;
+    const syncFilter = overrides?.syncFilter ?? reportSyncFilter;
+    const rangeStart = overrides?.rangeStart ?? startDate;
+    const rangeEnd = overrides?.rangeEnd ?? endDate;
+    const userSet = overrides?.users ? new Set(overrides.users) : selectedFilterUsersSet;
+
+    if (userSet.size > 0 && !userSet.has(normalizeUserKey(rep.reporterName))) {
+      return false;
+    }
+
+    const presence: MediaMigrationDbPresence =
+      rep.dbPresence ?? (rep.isReportInTargetDb ? "both" : "only_legacy");
+    if (dbFilter !== "all" && presence !== dbFilter) {
+      return false;
+    }
+
+    if (mediaFilter === "with_media" && rep.totalPhotos === 0) return false;
+    if (mediaFilter === "without_media" && rep.totalPhotos > 0) return false;
+
+    if (
+      syncFilter === "needs_migration" &&
+      (presence === "only_primary" || rep.isReportFullySynced)
+    ) {
+      return false;
+    }
+    if (syncFilter === "fully_synced" && !rep.isReportFullySynced) {
+      return false;
+    }
+
+    if (rangeStart && (!rep.reportDate || rep.reportDate < rangeStart)) return false;
+    if (rangeEnd && (!rep.reportDate || rep.reportDate > rangeEnd)) return false;
+
+    return true;
+  }
+
+  function applySelectionMatchingFilters(
+    overrides: {
+      users?: string[];
+      dbFilter?: ReportDbFilter;
+      mediaFilter?: ReportMediaFilter;
+      syncFilter?: ReportSyncFilter;
+      rangeStart?: string;
+      rangeEnd?: string;
+    },
+  ) {
+    if (!scanResult?.reportGroups) return;
+    const next: Record<string, boolean> = {};
+    scanResult.reportGroups.forEach((r) => {
+      if (r.dbPresence === "only_primary") return;
+      if (matchesReportStructuredFilters(r, overrides)) {
+        next[r.reportId] = true;
+      }
+    });
+    setSelectedReportIds(next);
+  }
+
   function toggleReportSelection(reportId: string) {
     if (migrating) return;
+    const target = scanResult?.reportGroups?.find((r) => r.reportId === reportId);
+    if (target?.dbPresence === "only_primary") return;
     setSelectedReportIds((prev) => ({
       ...prev,
       [reportId]: !prev[reportId],
     }));
   }
 
-  function toggleAllReports(selectAll: boolean) {
-    if (migrating || !scanResult?.reportGroups) return;
+  function handleChangeDbFilter(nextDb: ReportDbFilter) {
+    if (migrating) return;
+    setReportDbFilter(nextDb);
+    applySelectionMatchingFilters({ dbFilter: nextDb });
+  }
+
+  function handleChangeMediaFilter(nextMedia: ReportMediaFilter) {
+    if (migrating) return;
+    setReportMediaFilter(nextMedia);
+    applySelectionMatchingFilters({ mediaFilter: nextMedia });
+  }
+
+  function handleChangeSyncFilter(nextSync: ReportSyncFilter) {
+    if (migrating) return;
+    setReportSyncFilter(nextSync);
+    applySelectionMatchingFilters({ syncFilter: nextSync });
+  }
+
+  function handleToggleFilterUser(userKey: string) {
+    if (migrating) return;
+    const nextUsers = selectedFilterUsers.includes(userKey)
+      ? selectedFilterUsers.filter((k) => k !== userKey)
+      : [...selectedFilterUsers, userKey];
+    setSelectedFilterUsers(nextUsers);
+    applySelectionMatchingFilters({ users: nextUsers });
+  }
+
+  function handleResetFilterUsers() {
+    if (migrating) return;
+    setSelectedFilterUsers([]);
+    applySelectionMatchingFilters({ users: [] });
+  }
+
+  function handleResetAllFilters() {
+    if (migrating) return;
+    setSelectedFilterUsers([]);
+    setReportDbFilter("all");
+    setReportMediaFilter("all");
+    setReportSyncFilter("all");
+    setReportSearchQuery("");
+    setPeriodPreset("all");
+    setStartDate("");
+    setEndDate("");
+    applySelectionMatchingFilters({
+      users: [],
+      dbFilter: "all",
+      mediaFilter: "all",
+      syncFilter: "all",
+      rangeStart: "",
+      rangeEnd: "",
+    });
+  }
+
+  function selectAllFilteredReports() {
+    if (migrating) return;
+    setSelectedReportIds((prev) => {
+      const next = { ...prev };
+      filteredReportGroups.forEach((r) => {
+        if (r.dbPresence !== "only_primary") {
+          next[r.reportId] = true;
+        }
+      });
+      return next;
+    });
+  }
+
+  function selectOnlyFilteredReports() {
+    if (migrating) return;
     const next: Record<string, boolean> = {};
-    scanResult.reportGroups.forEach((r) => {
-      next[r.reportId] = selectAll;
+    filteredReportGroups.forEach((r) => {
+      if (r.dbPresence !== "only_primary") {
+        next[r.reportId] = true;
+      }
     });
     setSelectedReportIds(next);
+  }
+
+  function deselectAllFilteredReports() {
+    if (migrating) return;
+    setSelectedReportIds((prev) => {
+      const next = { ...prev };
+      filteredReportGroups.forEach((r) => {
+        delete next[r.reportId];
+      });
+      return next;
+    });
+  }
+
+  function clearAllReportSelections() {
+    if (migrating) return;
+    setSelectedReportIds({});
   }
 
   function toggleReportExpanded(reportId: string) {
@@ -221,43 +407,92 @@ export function MediaMigrationSubpanel(props: {
       const dates = calculatePresetDates(preset);
       setStartDate(dates.startDate);
       setEndDate(dates.endDate);
+      applySelectionMatchingFilters({
+        rangeStart: dates.startDate,
+        rangeEnd: dates.endDate,
+      });
     }
   }
 
-  function selectAllFilteredReports() {
-    if (migrating) return;
-    setSelectedReportIds((prev) => {
-      const next = { ...prev };
-      filteredReportGroups.forEach((r) => {
-        next[r.reportId] = true;
-      });
-      return next;
-    });
+  function handleDateRangeChange(bound: "start" | "end", value: string) {
+    setPeriodPreset("custom");
+    if (bound === "start") {
+      setStartDate(value);
+      applySelectionMatchingFilters({ rangeStart: value });
+    } else {
+      setEndDate(value);
+      applySelectionMatchingFilters({ rangeEnd: value });
+    }
   }
 
-  function deselectAllFilteredReports() {
-    if (migrating) return;
-    setSelectedReportIds((prev) => {
-      const next = { ...prev };
-      filteredReportGroups.forEach((r) => {
-        delete next[r.reportId];
-      });
-      return next;
+  const availableReportUsers = useMemo(() => {
+    if (!scanResult?.reportGroups) return [];
+    const map = new Map<
+      string,
+      { key: string; label: string; reportCount: number; mediaReportCount: number }
+    >();
+    scanResult.reportGroups.forEach((rep) => {
+      const key = normalizeUserKey(rep.reporterName);
+      if (!key) return;
+      const existing = map.get(key) || {
+        key,
+        label: rep.reporterName.trim(),
+        reportCount: 0,
+        mediaReportCount: 0,
+      };
+      existing.reportCount += 1;
+      if (rep.totalPhotos > 0) {
+        existing.mediaReportCount += 1;
+      }
+      map.set(key, existing);
     });
-  }
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [scanResult?.reportGroups]);
+
+  const filteredDropdownUsers = useMemo(() => {
+    if (!userFilterDropdownQuery.trim()) return availableReportUsers;
+    const q = userFilterDropdownQuery.trim().toLowerCase();
+    return availableReportUsers.filter((u) => u.label.toLowerCase().includes(q));
+  }, [availableReportUsers, userFilterDropdownQuery]);
+
+  const selectedFilterUsersSet = useMemo(
+    () => new Set(selectedFilterUsers),
+    [selectedFilterUsers],
+  );
+
+  const reportFilterFacetCounts = useMemo(() => {
+    const groups = scanResult?.reportGroups || [];
+    const counts = {
+      total: groups.length,
+      onlyLegacy: 0,
+      both: 0,
+      onlyPrimary: 0,
+      withMedia: 0,
+      withoutMedia: 0,
+      needsMigration: 0,
+      fullySynced: 0,
+    };
+    for (const rep of groups) {
+      const presence: MediaMigrationDbPresence =
+        rep.dbPresence ?? (rep.isReportInTargetDb ? "both" : "only_legacy");
+      if (presence === "only_legacy") counts.onlyLegacy += 1;
+      else if (presence === "both") counts.both += 1;
+      else counts.onlyPrimary += 1;
+
+      if (rep.totalPhotos > 0) counts.withMedia += 1;
+      else counts.withoutMedia += 1;
+
+      if (rep.isReportFullySynced) counts.fullySynced += 1;
+      else if (presence !== "only_primary") counts.needsMigration += 1;
+    }
+    return counts;
+  }, [scanResult?.reportGroups]);
 
   // Filtered Report Groups
   const filteredReportGroups = useMemo(() => {
     if (!scanResult?.reportGroups) return [];
     return scanResult.reportGroups.filter((rep) => {
-      // Filter periode tanggal
-      if (startDate && rep.reportDate && rep.reportDate < startDate) return false;
-      if (endDate && rep.reportDate && rep.reportDate > endDate) return false;
-
-      // Filter status
-      const isFullySynced = rep.needsMigrationCount === 0;
-      if (reportFilterStatus === "synced" && !isFullySynced) return false;
-      if (reportFilterStatus === "pending" && isFullySynced) return false;
+      if (!matchesReportStructuredFilters(rep)) return false;
 
       // Filter search
       if (reportSearchQuery.trim()) {
@@ -270,15 +505,40 @@ export function MediaMigrationSubpanel(props: {
       }
       return true;
     });
-  }, [scanResult?.reportGroups, startDate, endDate, reportFilterStatus, reportSearchQuery]);
+  }, [
+    scanResult?.reportGroups,
+    selectedFilterUsersSet,
+    reportDbFilter,
+    reportMediaFilter,
+    reportSyncFilter,
+    startDate,
+    endDate,
+    reportSearchQuery,
+  ]);
+
+  const isReportFilterActive = Boolean(
+    selectedFilterUsers.length > 0 ||
+      reportDbFilter !== "all" ||
+      reportMediaFilter !== "all" ||
+      reportSyncFilter !== "all" ||
+      startDate ||
+      endDate ||
+      reportSearchQuery.trim(),
+  );
 
   // Filtered Items for Flat Audit Table
   const filteredTableItems = useMemo(() => {
     if (!scanResult?.items) return [];
     return scanResult.items.filter((item) => {
+      if (
+        selectedFilterUsersSet.size > 0 &&
+        !selectedFilterUsersSet.has(normalizeUserKey(item.userRel.userName))
+      ) {
+        return false;
+      }
       // Filter periode tanggal
-      if (startDate && item.userRel.reportDate && item.userRel.reportDate < startDate) return false;
-      if (endDate && item.userRel.reportDate && item.userRel.reportDate > endDate) return false;
+      if (startDate && (!item.userRel.reportDate || item.userRel.reportDate < startDate)) return false;
+      if (endDate && (!item.userRel.reportDate || item.userRel.reportDate > endDate)) return false;
 
       if (tableFilterStatus === "synced") {
         if (item.status !== "synced" && item.status !== "already_synced") return false;
@@ -298,7 +558,14 @@ export function MediaMigrationSubpanel(props: {
       }
       return true;
     });
-  }, [scanResult?.items, startDate, endDate, tableFilterStatus, tableSearchQuery]);
+  }, [
+    scanResult?.items,
+    selectedFilterUsersSet,
+    startDate,
+    endDate,
+    tableFilterStatus,
+    tableSearchQuery,
+  ]);
 
   // Filtered users for config
   const filteredUserGroups = useMemo(() => {
@@ -308,54 +575,108 @@ export function MediaMigrationSubpanel(props: {
     );
   }, [scanResult?.userGroups, userSearchQuery]);
 
-  // Target count statistics
-  const selectedReportCount = useMemo(() => {
-    return Object.values(selectedReportIds).filter(Boolean).length;
-  }, [selectedReportIds]);
+  // Target count statistics (strictly aligned with active structured filters & migratable groups)
+  const selectableFilteredGroups = useMemo(() => {
+    return filteredReportGroups.filter((r) => r.dbPresence !== "only_primary");
+  }, [filteredReportGroups]);
 
   const selectedReportGroups = useMemo(() => {
     if (!scanResult?.reportGroups) return [];
-    return scanResult.reportGroups.filter((r) => selectedReportIds[r.reportId]);
-  }, [scanResult?.reportGroups, selectedReportIds]);
+    return scanResult.reportGroups.filter((r) => {
+      if (r.dbPresence === "only_primary") return false;
+      if (!selectedReportIds[r.reportId]) return false;
+      return matchesReportStructuredFilters(r);
+    });
+  }, [
+    scanResult?.reportGroups,
+    selectedReportIds,
+    selectedFilterUsersSet,
+    reportDbFilter,
+    reportMediaFilter,
+    reportSyncFilter,
+    startDate,
+    endDate,
+  ]);
+
+  const migratableSelectedGroups = useMemo(() => {
+    return selectedReportGroups.filter(
+      (r) => !skipAlreadySynced || !r.isReportFullySynced,
+    );
+  }, [selectedReportGroups, skipAlreadySynced]);
+
+  const selectedReportCount = selectedReportGroups.length;
+  const migratableReportCount = migratableSelectedGroups.length;
+  const skippedSyncedReportCount = selectedReportCount - migratableReportCount;
+
+  const selectedInFilteredCount = useMemo(() => {
+    return selectableFilteredGroups.filter((r) => Boolean(selectedReportIds[r.reportId])).length;
+  }, [selectableFilteredGroups, selectedReportIds]);
+
+  const filteredReportsTotalPhotos = useMemo(() => {
+    return filteredReportGroups.reduce((acc, r) => acc + (r.totalPhotos || 0), 0);
+  }, [filteredReportGroups]);
 
   const selectedTotalPhotos = useMemo(() => {
-    return selectedReportGroups.reduce((acc, r) => acc + (r.totalPhotos || 0), 0);
-  }, [selectedReportGroups]);
+    return migratableSelectedGroups.reduce(
+      (acc, r) => acc + (skipAlreadySynced ? r.totalPhotos - r.syncedPhotosCount : r.totalPhotos),
+      0,
+    );
+  }, [migratableSelectedGroups, skipAlreadySynced]);
+
+  const selectedTotalBytes = useMemo(() => {
+    return migratableSelectedGroups.reduce((acc, r) => acc + (r.totalBytes || 0), 0);
+  }, [migratableSelectedGroups]);
 
   const selectedActivitiesCount = useMemo(() => {
-    return selectedReportGroups.reduce((acc, r) => acc + (r.activitiesCount || 0), 0);
-  }, [selectedReportGroups]);
+    return migratableSelectedGroups.reduce((acc, r) => acc + (r.activitiesCount || 0), 0);
+  }, [migratableSelectedGroups]);
 
   async function handleStartMigration() {
-    if (!scanResult || scanResult.items.length === 0) {
-      void showError("Tidak Ada Data", "Pindai media terlebih dahulu sebelum memulai migrasi.");
+    if (!scanResult || !scanResult.reportGroups || scanResult.reportGroups.length === 0) {
+      void showError("Tidak Ada Data", "Pindai data dan media terlebih dahulu sebelum memulai migrasi.");
       return;
     }
 
-    const activeReportKeys = Object.keys(selectedReportIds).filter((k) => selectedReportIds[k]);
-    const activeUserKeys = Object.keys(selectedUserIds).filter((k) => selectedUserIds[k]);
+    const activeGroups = migratableSelectedGroups;
+    const activeReportKeys = activeGroups.map((r) => r.reportId);
 
-    if (activeReportKeys.length === 0 && activeUserKeys.length === 0) {
-      void showError("Peringatan", "Pilih minimal satu laporan atau petugas untuk dimigrasikan.");
+    if (selectedReportCount === 0) {
+      void showError("Peringatan", "Pilih minimal satu laporan untuk dimigrasikan.");
       return;
     }
+
+    if (activeGroups.length === 0) {
+      void showError(
+        "Semua Sudah Lengkap",
+        "Seluruh laporan terpilih sudah ada dan lengkap di DB Baru. Nonaktifkan opsi 'Lewati yang sudah ada' jika ingin menimpa ulang.",
+      );
+      return;
+    }
+
+    const selectedPhotoItems = activeGroups.flatMap((g) => g.items);
 
     const confirmed = await askConfirmation(
       "Mulai Migrasi Laporan & Dokumentasi?",
-      `Sistem akan memigrasikan data laporan harian, detail aktivitas, dan foto dokumentasi fisik ke Supabase Baru.\n\n` +
-        `• Hierarki folder storage dan nama file dipertahankan 100% presisi.\n` +
-        `• Relasi foreign key ke akun petugas (reporter_directory), daily_reports, dan daily_report_activities dipastikan utuh.\n` +
-        `• Penomoran aktivitas disesuaikan otomatis agar tidak terjadi bentrok.`,
-      "Ya, Mulai Migrasi Lengkap",
+      `Sistem akan memigrasikan tepat ${activeGroups.length} laporan terpilih (${selectedActivitiesCount} aktivitas, ${selectedTotalPhotos} foto) dari DB Lama ke DB Baru.\n\n` +
+        `• Hanya laporan & media yang dicentang yang diproses.\n` +
+        `• DB Lama hanya dibaca (tidak ada perubahan/penghapusan).\n` +
+        `• ${
+          skipAlreadySynced
+            ? "Data yang sudah ada di DB Baru tetap dipertahankan."
+            : "Mode timpa ulang aktif untuk item terpilih."
+        }`,
+      "Ya, Mulai Migrasi Terpilih",
     );
     if (!confirmed) return;
 
     setMigrating(true);
+    setActiveMigrationQueue(activeGroups);
     setViewMode("progress"); // Otomatis beralih ke UI Progres (persis seperti bulk PDF export)
     setMigrationResult(null);
+    setExecutionProgress(null);
     setLogs([]);
 
-    const initialLog = `[${new Date().toLocaleTimeString()}] Memulai migrasi data laporan dan dokumentasi media relasional...`;
+    const initialLog = `[${new Date().toLocaleTimeString()}] Memulai migrasi untuk ${activeGroups.length} laporan terpilih (${selectedPhotoItems.length} berkas media)...`;
     setLogs([initialLog]);
 
     const abortController = new AbortController();
@@ -363,21 +684,22 @@ export function MediaMigrationSubpanel(props: {
 
     try {
       const result = await executeMediaMigration(
-        scanResult.items,
+        selectedPhotoItems,
         {
-          selectedBucketIds,
+          selectedBucketIds: ["daily-report-proofs"],
           selectedReportIds: activeReportKeys,
-          selectedUserIds: activeUserKeys,
-          reportGroups: scanResult.reportGroups,
+          reportGroups: activeGroups,
           startDate: startDate || undefined,
           endDate: endDate || undefined,
           skipAlreadySynced,
-          includeOrphans,
+          includeOrphans: false,
+          onlyWithMedia: reportMediaFilter === "with_media",
           signal: abortController.signal,
           adminSession: props.adminSession,
         },
         (event) => {
           setProgress(event);
+          setExecutionProgress(event);
           if (event.logMessage) {
             setLogs((prev) => [...prev, `[${new Date().toLocaleTimeString()}] ${event.logMessage}`]);
           }
@@ -527,10 +849,10 @@ export function MediaMigrationSubpanel(props: {
             <div className="p-4 rounded-2xl bg-[var(--surface-muted)]/35 border border-[var(--border-soft)]">
               <span className="text-[11px] font-semibold text-[var(--text-muted)] block">Total Laporan Terdata</span>
               <strong className="text-lg font-black text-[var(--text-primary)] mt-0.5 block">
-                {(scanResult.reportGroups?.length || 0).toLocaleString("id-ID")} Laporan
+                {reportFilterFacetCounts.total.toLocaleString("id-ID")} Laporan
               </strong>
               <small className="text-[10px] text-[var(--text-muted)]">
-                {scanResult.userGroups.length} akun petugas terikat
+                Lama: {reportFilterFacetCounts.onlyLegacy + reportFilterFacetCounts.both} · DB Baru saja: {reportFilterFacetCounts.onlyPrimary}
               </small>
             </div>
 
@@ -580,7 +902,7 @@ export function MediaMigrationSubpanel(props: {
                 <span className="text-[11px] text-[var(--text-muted)]">
                   {startDate || endDate ? (
                     <span className="text-blue-500 font-semibold">
-                      Aktif: {startDate || "Awal"} s/d {endDate || "Sekarang"} • Menampilkan {filteredReportGroups.length} laporan ({filteredTableItems.length} berkas)
+                      Aktif: {startDate || "Awal"} s/d {endDate || "Sekarang"} • Menampilkan {filteredReportGroups.length} laporan ({filteredReportsTotalPhotos} berkas foto)
                     </span>
                   ) : (
                     "Menampilkan seluruh periode laporan (tanpa pembatasan tanggal)"
@@ -621,7 +943,7 @@ export function MediaMigrationSubpanel(props: {
             </div>
           </div>
 
-          {/* Date range inputs & Quick Select */}
+          {/* Date range inputs */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-[var(--border-soft)] text-xs">
             <div className="flex flex-wrap items-center gap-3">
               <div className="flex items-center gap-2">
@@ -629,10 +951,7 @@ export function MediaMigrationSubpanel(props: {
                 <input
                   type="date"
                   value={startDate}
-                  onChange={(e) => {
-                    setStartDate(e.target.value);
-                    setPeriodPreset("custom");
-                  }}
+                  onChange={(e) => handleDateRangeChange("start", e.target.value)}
                   disabled={migrating}
                   className="text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-muted)]/30 text-[var(--text-primary)]"
                 />
@@ -643,10 +962,7 @@ export function MediaMigrationSubpanel(props: {
                 <input
                   type="date"
                   value={endDate}
-                  onChange={(e) => {
-                    setEndDate(e.target.value);
-                    setPeriodPreset("custom");
-                  }}
+                  onChange={(e) => handleDateRangeChange("end", e.target.value)}
                   disabled={migrating}
                   className="text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-muted)]/30 text-[var(--text-primary)]"
                 />
@@ -664,26 +980,9 @@ export function MediaMigrationSubpanel(props: {
               )}
             </div>
 
-            {/* Quick Actions for Filtered Period */}
-            <div className="flex items-center gap-2 text-xs">
-              <button
-                type="button"
-                onClick={selectAllFilteredReports}
-                disabled={migrating || filteredReportGroups.length === 0}
-                className="text-[11px] text-blue-500 hover:underline font-semibold cursor-pointer"
-              >
-                Pilih Semua di Periode Ini ({filteredReportGroups.length})
-              </button>
-              <span className="text-gray-400">·</span>
-              <button
-                type="button"
-                onClick={deselectAllFilteredReports}
-                disabled={migrating || filteredReportGroups.length === 0}
-                className="text-[11px] text-[var(--text-muted)] hover:underline font-semibold cursor-pointer"
-              >
-                Batalkan
-              </button>
-            </div>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              Mengubah periode otomatis menyesuaikan target pilihan di bawah.
+            </span>
           </div>
         </div>
       )}
@@ -692,13 +991,21 @@ export function MediaMigrationSubpanel(props: {
       {scanResult && (
         <div className="surface-card rounded-[22px] p-4 sm:p-5 border border-blue-500/30 bg-gradient-to-r from-blue-950/20 via-[var(--surface-app)] to-indigo-950/20 shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
-            <span className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-2">
+            <span className="text-xs font-bold text-[var(--text-primary)] flex flex-wrap items-center gap-2">
               <span className="inline-block w-2.5 h-2.5 rounded-full bg-blue-500 animate-pulse" />
-              <span>Target Migrasi: {selectedReportCount} dari {scanResult.reportGroups?.length || 0} Laporan Terpilih</span>
+              <span>
+                Target Migrasi: {migratableReportCount} laporan siap diproses
+              </span>
+              <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                ({selectedReportCount} dicentang · {selectableFilteredGroups.length} tampil dapat dimigrasikan •{" "}
+                {selectedTotalPhotos} foto • {formatMediaBytes(selectedTotalBytes)})
+              </span>
             </span>
             <p className="text-[11px] text-[var(--text-muted)]">
               {skipAlreadySynced
-                ? "Mode Resumable aktif: Berkas dan relasi yang sudah tersinkronisasi akan dilewati secara otomatis."
+                ? skippedSyncedReportCount > 0
+                  ? `Mode Resumable aktif: ${skippedSyncedReportCount} laporan terpilih sudah lengkap di DB Baru dan akan dilewati otomatis.`
+                  : "Mode Resumable aktif: Berkas dan relasi yang sudah tersinkronisasi akan dilewati secara otomatis."
                 : "Semua berkas terpilih akan ditimpa ulang (overwrite)."}
             </p>
           </div>
@@ -717,11 +1024,15 @@ export function MediaMigrationSubpanel(props: {
               <button
                 type="button"
                 onClick={handleStartMigration}
-                disabled={loading || migrating || selectedReportCount === 0}
+                disabled={loading || migrating || migratableReportCount === 0}
                 className="px-6 py-2.5 rounded-xl font-bold text-xs bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 hover:from-blue-500 hover:to-indigo-500 text-white transition flex items-center gap-2 shadow-lg shadow-blue-500/20 cursor-pointer disabled:opacity-50"
               >
-                <span>🚀</span>
-                <span>Mulai Migrasi Laporan &amp; Dokumentasi</span>
+                <span>{selectedReportCount > 0 && migratableReportCount === 0 ? "✓" : "🚀"}</span>
+                <span>
+                  {selectedReportCount > 0 && migratableReportCount === 0
+                    ? "Semua Terpilih Sudah Lengkap"
+                    : "Mulai Migrasi Laporan & Dokumentasi"}
+                </span>
               </button>
             )}
           </div>
@@ -741,7 +1052,13 @@ export function MediaMigrationSubpanel(props: {
             }`}
           >
             <span>📑</span>
-            <span>Kelompok Laporan &amp; Dokumentasi ({scanResult?.reportGroups?.length || 0})</span>
+            <span>
+              Kelompok Laporan &amp; Dokumentasi (
+              {isReportFilterActive
+                ? `${filteredReportGroups.length}/${scanResult?.reportGroups?.length || 0}`
+                : scanResult?.reportGroups?.length || 0}
+              )
+            </span>
           </button>
 
           <button
@@ -791,70 +1108,307 @@ export function MediaMigrationSubpanel(props: {
       {/* TAB 1: REPORTS & DOCUMENTATION VIEW */}
       {activeTab === "reports" && scanResult && (
         <div className="space-y-4">
-          {/* Filter Bar for Reports */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => toggleAllReports(true)}
-                disabled={migrating}
-                className="text-xs px-2.5 py-1 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-muted)]/30 text-blue-500 hover:text-blue-600 font-semibold cursor-pointer"
-              >
-                Pilih Semua
-              </button>
-              <button
-                type="button"
-                onClick={() => toggleAllReports(false)}
-                disabled={migrating}
-                className="text-xs px-2.5 py-1 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-muted)]/30 text-[var(--text-muted)] hover:text-[var(--text-primary)] font-semibold cursor-pointer"
-              >
-                Batalkan Pilihan
-              </button>
-              <span className="text-xs text-[var(--text-muted)] ml-2">
-                Terpilih: <strong>{selectedReportCount}</strong> laporan
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Filter status */}
-              <div className="flex items-center p-0.5 rounded-lg bg-[var(--surface-muted)]/40 border border-[var(--border-soft)] text-xs">
-                <button
-                  type="button"
-                  onClick={() => setReportFilterStatus("all")}
-                  className={`px-2.5 py-1 rounded-md font-semibold transition ${
-                    reportFilterStatus === "all" ? "bg-blue-600 text-white" : "text-[var(--text-muted)]"
-                  }`}
-                >
-                  Semua
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReportFilterStatus("pending")}
-                  className={`px-2.5 py-1 rounded-md font-semibold transition ${
-                    reportFilterStatus === "pending" ? "bg-amber-600 text-white" : "text-[var(--text-muted)]"
-                  }`}
-                >
-                  ⏳ Belum Lengkap
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReportFilterStatus("synced")}
-                  className={`px-2.5 py-1 rounded-md font-semibold transition ${
-                    reportFilterStatus === "synced" ? "bg-emerald-600 text-white" : "text-[var(--text-muted)]"
-                  }`}
-                >
-                  ✓ Lengkap di DB Baru
-                </button>
+          {/* Structured Filter & Selection Header Card */}
+          <div className="surface-card rounded-[20px] p-4 border border-[var(--border-soft)] space-y-3.5 bg-[var(--surface-muted)]/15">
+            {/* Row 1: Search & User Multiselect */}
+            <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto] gap-2.5 items-center">
+              <div className="relative">
+                <input
+                  type="text"
+                  placeholder="Cari nama petugas, tanggal (YYYY-MM-DD), tim, atau ID laporan..."
+                  value={reportSearchQuery}
+                  onChange={(e) => setReportSearchQuery(e.target.value)}
+                  className="w-full text-xs px-3.5 py-2 rounded-xl border border-[var(--border-soft)] bg-[var(--surface-panel-strong)] text-[var(--text-primary)] placeholder-[var(--text-muted)]"
+                />
               </div>
 
-              {/* Search reports */}
-              <input
-                type="text"
-                placeholder="Cari nama petugas / tanggal / tim..."
-                value={reportSearchQuery}
-                onChange={(e) => setReportSearchQuery(e.target.value)}
-                className="text-xs px-3 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-muted)]/30 text-[var(--text-primary)] placeholder-[var(--text-muted)] w-56"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Filter Multiselect User */}
+                <div ref={userFilterRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setUserFilterOpen((open) => !open)}
+                    disabled={migrating || availableReportUsers.length === 0}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold transition flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
+                      selectedFilterUsers.length > 0
+                        ? "bg-blue-600 text-white border-blue-500 shadow-xs"
+                        : "bg-[var(--surface-panel-strong)] text-[var(--text-primary)] border-[var(--border-soft)] hover:bg-[var(--surface-muted)]/40"
+                    }`}
+                  >
+                    <span>👤</span>
+                    <span>
+                      {selectedFilterUsers.length > 0
+                        ? `${selectedFilterUsers.length} Petugas Dipilih`
+                        : "Filter Petugas (Semua)"}
+                    </span>
+                    <span className="text-[10px] opacity-80">{userFilterOpen ? "▲" : "▼"}</span>
+                  </button>
+
+                  {userFilterOpen && (
+                    <div className="absolute right-0 z-30 mt-1.5 w-80 rounded-xl border border-[var(--border-soft)] bg-[var(--surface-panel-strong)] shadow-xl p-2.5 space-y-2">
+                      <input
+                        type="text"
+                        placeholder="Cari nama petugas..."
+                        value={userFilterDropdownQuery}
+                        onChange={(e) => setUserFilterDropdownQuery(e.target.value)}
+                        className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-muted)]/30 text-[var(--text-primary)] placeholder-[var(--text-muted)]"
+                      />
+                      <div className="flex items-center justify-between text-[11px] px-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const allKeys = availableReportUsers.map((u) => u.key);
+                            setSelectedFilterUsers(allKeys);
+                            applySelectionMatchingFilters({ users: allKeys });
+                          }}
+                          className="text-blue-500 hover:underline font-semibold cursor-pointer"
+                        >
+                          Pilih Semua ({availableReportUsers.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleResetFilterUsers}
+                          className="text-[var(--text-muted)] hover:text-red-500 hover:underline font-semibold cursor-pointer"
+                        >
+                          Reset (Semua Petugas)
+                        </button>
+                      </div>
+                      <div className="max-h-60 overflow-y-auto space-y-1 pr-0.5">
+                        {filteredDropdownUsers.length === 0 ? (
+                          <div className="text-[11px] text-[var(--text-muted)] py-3 text-center">
+                            Petugas tidak ditemukan.
+                          </div>
+                        ) : (
+                          filteredDropdownUsers.map((u) => {
+                            const checked = selectedFilterUsersSet.has(u.key);
+                            return (
+                              <label
+                                key={u.key}
+                                className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition select-none ${
+                                  checked
+                                    ? "bg-blue-500/15 text-[var(--text-primary)]"
+                                    : "hover:bg-[var(--surface-muted)]/40 text-[var(--text-muted)]"
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => handleToggleFilterUser(u.key)}
+                                    className="rounded border-[var(--border-soft)] text-blue-600 focus:ring-blue-500 h-3.5 w-3.5 shrink-0"
+                                  />
+                                  <span className="font-medium truncate" title={u.label}>
+                                    {u.label}
+                                  </span>
+                                </span>
+                                <span className="text-[10px] font-mono shrink-0 text-[var(--text-muted)]">
+                                  {u.reportCount} lap · {u.mediaReportCount} med
+                                </span>
+                              </label>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {isReportFilterActive && (
+                  <button
+                    type="button"
+                    onClick={handleResetAllFilters}
+                    disabled={migrating}
+                    className="px-3 py-2 rounded-xl border border-red-500/25 bg-red-500/10 text-red-500 hover:bg-red-500/20 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    ✕ Reset Semua Filter
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {selectedFilterUsers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[var(--text-muted)] font-semibold">Petugas aktif:</span>
+                {selectedFilterUsers.map((userKey) => {
+                  const found = availableReportUsers.find((u) => u.key === userKey);
+                  return (
+                    <button
+                      key={userKey}
+                      type="button"
+                      onClick={() => handleToggleFilterUser(userKey)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-500 border border-blue-500/30 hover:bg-blue-500/25 font-semibold cursor-pointer"
+                    >
+                      <span>{found?.label || userKey}</span>
+                      <span>✕</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Row 2: Clearly Labeled Facet Filters */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-1">
+              {/* Group 1: DB Presence */}
+              <div className="space-y-1.5">
+                <span className="block text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  Keberadaan Database
+                </span>
+                <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--surface-panel-strong)] border border-[var(--border-soft)] text-[11px]">
+                  {(
+                    [
+                      { id: "all", label: `Semua (${reportFilterFacetCounts.total})` },
+                      { id: "only_legacy", label: `Hanya DB Lama (${reportFilterFacetCounts.onlyLegacy})` },
+                      { id: "both", label: `Lama & Baru (${reportFilterFacetCounts.both})` },
+                      { id: "only_primary", label: `Hanya DB Baru (${reportFilterFacetCounts.onlyPrimary})` },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={migrating}
+                      onClick={() => handleChangeDbFilter(opt.id)}
+                      className={`px-2 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                        reportDbFilter === opt.id
+                          ? "bg-blue-600 text-white shadow-xs"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Group 2: Media Availability */}
+              <div className="space-y-1.5">
+                <span className="block text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  Ketersediaan Media / Foto
+                </span>
+                <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--surface-panel-strong)] border border-[var(--border-soft)] text-[11px]">
+                  {(
+                    [
+                      { id: "all", label: `Semua (${reportFilterFacetCounts.total})` },
+                      { id: "with_media", label: `📷 Ada Media (${reportFilterFacetCounts.withMedia})` },
+                      { id: "without_media", label: `🚫 Tanpa Media (${reportFilterFacetCounts.withoutMedia})` },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={migrating}
+                      onClick={() => handleChangeMediaFilter(opt.id)}
+                      className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                        reportMediaFilter === opt.id
+                          ? "bg-indigo-600 text-white shadow-xs"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Group 3: Migration Sync Status */}
+              <div className="space-y-1.5">
+                <span
+                  className="block text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]"
+                  title="Perlu Migrasi: laporan DB Lama yang teks/aktivitas/fotonya belum lengkap di DB Baru. Sudah Sinkron: seluruh isi dan foto sudah identik di DB Baru."
+                >
+                  Status Kelengkapan Migrasi
+                </span>
+                <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--surface-panel-strong)] border border-[var(--border-soft)] text-[11px]">
+                  {(
+                    [
+                      { id: "all", label: `Semua (${reportFilterFacetCounts.total})` },
+                      {
+                        id: "needs_migration",
+                        label: `⏳ Perlu Migrasi (${reportFilterFacetCounts.needsMigration})`,
+                        activeClass: "bg-amber-600 text-white shadow-xs",
+                      },
+                      {
+                        id: "fully_synced",
+                        label: `✓ Sudah Sinkron (${reportFilterFacetCounts.fullySynced})`,
+                        activeClass: "bg-emerald-600 text-white shadow-xs",
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={migrating}
+                      onClick={() => handleChangeSyncFilter(opt.id)}
+                      className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                        reportSyncFilter === opt.id
+                          ? "activeClass" in opt
+                            ? opt.activeClass
+                            : "bg-blue-600 text-white shadow-xs"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Row 3: Selection Bar & Exact Counters */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-3 border-t border-[var(--border-soft)]">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={selectAllFilteredReports}
+                  disabled={migrating || selectableFilteredGroups.length === 0}
+                  className="text-xs px-2.5 py-1 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-panel-strong)] text-blue-500 hover:bg-blue-500/10 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Pilih Tampil ({selectableFilteredGroups.length})
+                </button>
+                {reportSearchQuery.trim() && (
+                  <button
+                    type="button"
+                    onClick={selectOnlyFilteredReports}
+                    disabled={migrating || selectableFilteredGroups.length === 0}
+                    className="text-xs px-2.5 py-1 rounded-lg border border-indigo-500/30 bg-indigo-500/10 text-indigo-500 hover:bg-indigo-500/20 font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Hanya Pilih Hasil Pencarian ({selectableFilteredGroups.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={deselectAllFilteredReports}
+                  disabled={migrating || selectedInFilteredCount === 0}
+                  className="text-xs px-2.5 py-1 rounded-lg border border-[var(--border-soft)] bg-[var(--surface-panel-strong)] text-[var(--text-muted)] hover:text-[var(--text-primary)] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Batalkan Tampil ({selectedInFilteredCount})
+                </button>
+                {selectedReportCount > selectedInFilteredCount && (
+                  <button
+                    type="button"
+                    onClick={clearAllReportSelections}
+                    disabled={migrating}
+                    className="text-xs px-2.5 py-1 rounded-lg border border-red-500/20 bg-red-500/10 text-red-500 hover:bg-red-500/20 font-semibold cursor-pointer"
+                  >
+                    Kosongkan Semua ({selectedReportCount})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                <span>
+                  Tampil: <strong className="text-[var(--text-primary)]">{filteredReportGroups.length}</strong>
+                  {filteredReportGroups.length !== selectableFilteredGroups.length &&
+                    ` (${selectableFilteredGroups.length} bisa dimigrasi)`}
+                </span>
+                <span>•</span>
+                <span>
+                  Terpilih: <strong className="text-blue-500">{selectedInFilteredCount}</strong> / {selectableFilteredGroups.length}
+                </span>
+                <span>•</span>
+                <span>
+                  Siap Migrasi: <strong className="text-emerald-500">{migratableReportCount}</strong>
+                </span>
+              </div>
             </div>
           </div>
 
@@ -866,17 +1420,20 @@ export function MediaMigrationSubpanel(props: {
               </div>
             ) : (
               filteredReportGroups.map((rep) => {
-                const isSelected = Boolean(selectedReportIds[rep.reportId]);
+                const isPrimaryOnly = rep.dbPresence === "only_primary";
+                const isSelected = !isPrimaryOnly && Boolean(selectedReportIds[rep.reportId]);
                 const isExpanded = Boolean(expandedReports[rep.reportId]);
-                const isFullySynced = rep.needsMigrationCount === 0;
+                const isFullySynced = rep.isReportFullySynced;
 
                 return (
                   <div
                     key={rep.reportId}
                     className={`rounded-[20px] border transition-all duration-200 overflow-hidden ${
-                      isSelected
-                        ? "bg-[var(--surface-card)] border-blue-500/40 shadow-sm"
-                        : "bg-[var(--surface-card)]/60 border-[var(--border-soft)] opacity-80"
+                      isPrimaryOnly
+                        ? "bg-[var(--surface-card)]/70 border-emerald-500/25"
+                        : isSelected
+                          ? "bg-[var(--surface-card)] border-blue-500/40 shadow-sm"
+                          : "bg-[var(--surface-card)]/60 border-[var(--border-soft)] opacity-80"
                     }`}
                   >
                     {/* Report Header Bar */}
@@ -886,8 +1443,13 @@ export function MediaMigrationSubpanel(props: {
                           type="checkbox"
                           checked={isSelected}
                           onChange={() => toggleReportSelection(rep.reportId)}
-                          disabled={migrating}
-                          className="rounded border-[var(--border-soft)] text-blue-600 focus:ring-blue-500 h-4 w-4 shrink-0 cursor-pointer"
+                          disabled={migrating || isPrimaryOnly}
+                          title={
+                            isPrimaryOnly
+                              ? "Laporan ini hanya ada di DB Baru dan tidak perlu dimigrasikan"
+                              : undefined
+                          }
+                          className="rounded border-[var(--border-soft)] text-blue-600 focus:ring-blue-500 h-4 w-4 shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         />
 
                         <div className="min-w-0">
@@ -905,19 +1467,76 @@ export function MediaMigrationSubpanel(props: {
                             </span>
                           </div>
 
-                          <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)] mt-1 font-mono">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)] mt-1 font-mono">
                             <span>ID: <code className="text-gray-400">{rep.reportId.slice(0, 13)}...</code></span>
                             <span>•</span>
                             <span>{rep.activitiesCount} Aktivitas Terdata</span>
                             <span>•</span>
                             <span>{rep.totalPhotos} Berkas Foto ({formatMediaBytes(rep.totalBytes)})</span>
+                            <span>•</span>
+                            <span>
+                              Last edit:{" "}
+                              <strong className="text-[var(--text-primary)]">
+                                {rep.lastEditedAt
+                                  ? `${formatWitaDateTime(rep.lastEditedAt)} WITA`
+                                  : "Tidak terdata"}
+                              </strong>
+                            </span>
                           </div>
                         </div>
                       </div>
 
                       {/* Right Status Badge & Expand Action */}
-                      <div className="flex items-center gap-3 self-end sm:self-center shrink-0">
-                        {isFullySynced ? (
+                      <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-center shrink-0">
+                        {rep.totalPhotos === 0 && (
+                          <span className="px-2 py-1 rounded-full text-[10px] font-semibold bg-slate-500/10 text-[var(--text-muted)] border border-[var(--border-soft)]">
+                            Tanpa Media
+                          </span>
+                        )}
+
+                        {rep.reportDate ? (
+                          isPrimaryOnly ? (
+                            <span
+                              title={`Laporan ${rep.reporterName} untuk tanggal ${rep.reportDate} hanya tersimpan di DB Baru`}
+                              className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 flex items-center gap-1"
+                            >
+                              <span>🗄️</span>
+                              <span>Hanya di DB Baru</span>
+                            </span>
+                          ) : rep.hasSameUserDateInTargetDb ? (
+                            <span
+                              title={`Laporan ${rep.reporterName} untuk tanggal ${rep.reportDate} sudah ada di DB Baru${
+                                rep.targetDbMatchedReportUpdatedAt
+                                  ? ` (Last edit DB Baru: ${formatWitaDateTime(rep.targetDbMatchedReportUpdatedAt)} WITA)`
+                                  : ""
+                              }`}
+                              className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border border-cyan-500/30 flex items-center gap-1"
+                            >
+                              <span>📅</span>
+                              <span>
+                                DB Baru (Tgl Sama): Sudah Ada
+                                {(rep.targetDbSameUserDateCount || 0) > 1
+                                  ? ` (${rep.targetDbSameUserDateCount})`
+                                  : ""}
+                              </span>
+                            </span>
+                          ) : (
+                            <span
+                              title={`Laporan ${rep.reporterName} untuk tanggal ${rep.reportDate} belum ada di DB Baru`}
+                              className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-orange-500/10 text-orange-600 dark:text-orange-400 border border-orange-500/30 flex items-center gap-1"
+                            >
+                              <span>📅</span>
+                              <span>DB Baru (Tgl Sama): Belum Ada</span>
+                            </span>
+                          )
+                        ) : null}
+
+                        {isPrimaryOnly ? (
+                          <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-slate-500/15 text-[var(--text-muted)] border border-[var(--border-soft)] flex items-center gap-1.5">
+                            <span>✓</span>
+                            <span>Tidak Perlu Migrasi</span>
+                          </span>
+                        ) : isFullySynced ? (
                           <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-500 border border-emerald-500/30 flex items-center gap-1.5 shadow-sm">
                             <span>✓</span>
                             <span>Lengkap di DB Baru</span>
@@ -925,12 +1544,12 @@ export function MediaMigrationSubpanel(props: {
                         ) : rep.isReportInTargetDb ? (
                           <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-blue-500/15 text-blue-500 border border-blue-500/30 flex items-center gap-1.5">
                             <span>⏳</span>
-                            <span>Teks Ada ({rep.syncedPhotosCount}/{rep.totalPhotos} Foto)</span>
+                            <span>Ada di Keduanya ({rep.syncedPhotosCount}/{rep.totalPhotos} Foto)</span>
                           </span>
                         ) : (
                           <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-500 border border-amber-500/30 flex items-center gap-1.5">
                             <span>⏳</span>
-                            <span>Belum Dimigrasikan</span>
+                            <span>Hanya di DB Lama</span>
                           </span>
                         )}
 
@@ -1352,7 +1971,23 @@ export function MediaMigrationSubpanel(props: {
       )}
 
       {/* MODE 2: PROGRES MIGRASI (PERSIS SEPERTI PROGRES PDF BULK DOWNLOAD) */}
-      {viewMode === "progress" && (
+      {viewMode === "progress" && (() => {
+        const queueGroups =
+          activeMigrationQueue.length > 0 ? activeMigrationQueue : migratableSelectedGroups;
+        const queueActivitiesCount = queueGroups.reduce(
+          (acc, r) => acc + (r.activitiesCount || 0),
+          0,
+        );
+        const queuePhotosCount = queueGroups.reduce(
+          (acc, r) =>
+            acc + (skipAlreadySynced ? Math.max(0, r.totalPhotos - r.syncedPhotosCount) : r.totalPhotos),
+          0,
+        );
+        const liveProgress = executionProgress || progress;
+        const liveReportStates = liveProgress?.reportStates || {};
+        const liveActivityStates = liveProgress?.activityStates || {};
+
+        return (
         <div className="surface-card rounded-[28px] p-5 sm:p-6 space-y-6 border border-blue-500/20 shadow-sm animate-fadeIn">
           {/* Header Progress Page */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[var(--border-soft)] pb-4">
@@ -1402,7 +2037,7 @@ export function MediaMigrationSubpanel(props: {
 
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold px-3 py-1 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
-                Total: {selectedReportGroups.length} Laporan Terpilih • {selectedActivitiesCount} Aktivitas • {selectedTotalPhotos} Foto
+                Total: {queueGroups.length} Laporan Diproses • {queueActivitiesCount} Aktivitas • {queuePhotosCount} Foto
               </span>
             </div>
           </div>
@@ -1419,12 +2054,12 @@ export function MediaMigrationSubpanel(props: {
                   <span className="text-red-500 font-extrabold text-sm">✕</span>
                 )}
                 <span className="font-extrabold">
-                  {progress?.statusText || (migrating ? "Sedang memigrasikan data..." : migrationResult ? "Migrasi rampung." : "Siap bermigrasi.")}
+                  {liveProgress?.statusText || (migrating ? "Sedang memigrasikan data..." : migrationResult ? "Migrasi rampung." : "Siap bermigrasi.")}
                 </span>
               </div>
               <div className="text-[var(--text-muted)]">
-                {progress?.percent || (migrationResult ? 100 : 0)}% Selesai (
-                {progress?.completedItems || (migrationResult ? migrationResult.totalItems : 0)} / {progress?.totalItems || selectedReportGroups.length} Diproses)
+                {liveProgress?.percent || (migrationResult ? 100 : 0)}% Selesai (
+                {liveProgress?.completedItems ?? (migrationResult ? migrationResult.totalItems : 0)} / {liveProgress?.totalItems || queueGroups.length} Diproses)
               </div>
             </div>
 
@@ -1438,7 +2073,7 @@ export function MediaMigrationSubpanel(props: {
                       ? "bg-emerald-500"
                       : "bg-red-500"
                 }`}
-                style={{ width: `${Math.min(100, progress?.percent || (migrationResult ? 100 : 0))}%` }}
+                style={{ width: `${Math.min(100, liveProgress?.percent || (migrationResult ? 100 : 0))}%` }}
               />
             </div>
 
@@ -1447,25 +2082,25 @@ export function MediaMigrationSubpanel(props: {
               <div className="p-3 rounded-xl bg-[var(--surface-muted)]/40 border border-[var(--border-soft)]/60">
                 <span className="text-[11px] text-[var(--text-muted)] font-medium">Petugas Aktif</span>
                 <p className="text-sm font-bold text-[var(--text-primary)] truncate mt-0.5">
-                  {progress?.currentItem?.userRel.userName || (migrating ? "Memproses..." : "-")}
+                  {liveProgress?.currentReporterName || liveProgress?.currentItem?.userRel.userName || (migrating ? "Memproses..." : "-")}
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-[var(--surface-muted)]/40 border border-[var(--border-soft)]/60">
                 <span className="text-[11px] text-[var(--text-muted)] font-medium">Laporan Termigrasi</span>
                 <p className="text-sm font-bold text-[var(--text-primary)] mt-0.5">
-                  {migrationResult?.migratedReportsCount ?? progress?.completedItems ?? 0} / {selectedReportGroups.length}
+                  {migrationResult?.migratedReportsCount ?? liveProgress?.migratedReportsCount ?? 0} / {queueGroups.length}
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-[var(--surface-muted)]/40 border border-[var(--border-soft)]/60">
                 <span className="text-[11px] text-[var(--text-muted)] font-medium">Aktivitas Tercover</span>
                 <p className="text-sm font-bold text-[var(--text-primary)] mt-0.5">
-                  {migrationResult?.migratedActivitiesCount ?? selectedActivitiesCount} Aktivitas
+                  {migrationResult?.migratedActivitiesCount ?? liveProgress?.migratedActivitiesCount ?? 0} / {queueActivitiesCount} Aktivitas
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-[var(--surface-muted)]/40 border border-[var(--border-soft)]/60">
                 <span className="text-[11px] text-[var(--text-muted)] font-medium">Media &amp; Kuota</span>
                 <p className="text-sm font-bold text-blue-600 dark:text-blue-400 mt-0.5">
-                  {formatMediaBytes(progress?.transferredBytes || migrationResult?.transferredBytes || 0)}
+                  {formatMediaBytes(liveProgress?.transferredBytes || migrationResult?.transferredBytes || 0)}
                 </p>
               </div>
             </div>
@@ -1493,13 +2128,21 @@ export function MediaMigrationSubpanel(props: {
           {/* Hierarchical Progress Tree View (persis seperti bulk download) */}
           <div className="space-y-3">
             <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-2">
-              <span>Struktur Antrean &amp; Status Laporan yang Dimigrasikan ({selectedReportGroups.length} Laporan)</span>
+              <span>Struktur Antrean &amp; Status Laporan yang Dimigrasikan ({queueGroups.length} Laporan)</span>
             </h5>
 
             <div className="rounded-2xl border border-[var(--border-soft)] divide-y divide-[var(--border-soft)] bg-[var(--surface-panel-strong)] overflow-hidden shadow-2xs max-h-[500px] overflow-y-auto">
-              {selectedReportGroups.map((rep, rIdx) => {
-                const isCurrentlyMigrating = migrating && progress?.currentItem?.userRel.reportId === rep.reportId;
-                const isDone = rep.isReportFullySynced || (migrationResult && migrationResult.success);
+              {queueGroups.map((rep, rIdx) => {
+                const liveState = liveReportStates[rep.reportId];
+                const isCurrentlyMigrating =
+                  migrating &&
+                  (liveState === "migrating" ||
+                    liveProgress?.currentReportId === rep.reportId ||
+                    liveProgress?.currentItem?.userRel.reportId === rep.reportId);
+                const isFailed = liveState === "failed";
+                const isDone =
+                  liveState === "done" ||
+                  (!isFailed && !isCurrentlyMigrating && Boolean(migrationResult?.success));
 
                 return (
                   <div
@@ -1507,9 +2150,11 @@ export function MediaMigrationSubpanel(props: {
                     className={`p-3.5 sm:p-4 space-y-2.5 transition ${
                       isCurrentlyMigrating
                         ? "bg-blue-500/10"
-                        : isDone
-                          ? "bg-emerald-500/5"
-                          : ""
+                        : isFailed
+                          ? "bg-red-500/5"
+                          : isDone
+                            ? "bg-emerald-500/5"
+                            : ""
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -1518,6 +2163,10 @@ export function MediaMigrationSubpanel(props: {
                           {isCurrentlyMigrating ? (
                             <span className="relative flex h-6 w-6 items-center justify-center rounded-full bg-blue-500/20 text-blue-600 dark:text-blue-400 font-bold border border-blue-500/50 shadow-xs animate-pulse">
                               <SpinnerIcon className="h-3.5 w-3.5 animate-spin" />
+                            </span>
+                          ) : isFailed ? (
+                            <span className="flex h-6 w-6 items-center justify-center rounded-full bg-red-500/20 text-red-600 dark:text-red-400 font-bold text-xs border border-red-500/40 shadow-2xs">
+                              ✕
                             </span>
                           ) : isDone ? (
                             <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 font-bold text-xs border border-emerald-500/40 shadow-2xs">
@@ -1549,18 +2198,20 @@ export function MediaMigrationSubpanel(props: {
                       </div>
 
                       <div className="flex items-center gap-2">
-                        {isCurrentlyMigrating && (
+                        {isCurrentlyMigrating ? (
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30 flex items-center gap-1 animate-pulse">
                             <SpinnerIcon className="h-3 w-3 animate-spin" />
                             <span>Memproses...</span>
                           </span>
-                        )}
-                        {isDone && (
+                        ) : isFailed ? (
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30">
+                            Gagal ✕
+                          </span>
+                        ) : isDone ? (
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
                             Selesai Lengkap ✓
                           </span>
-                        )}
-                        {!isCurrentlyMigrating && !isDone && (
+                        ) : (
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--surface-muted)] text-[var(--text-muted)]">
                             Menunggu Antrean
                           </span>
@@ -1570,36 +2221,71 @@ export function MediaMigrationSubpanel(props: {
 
                     {/* Sub-tree branch connector lines: Kegiatan & Foto */}
                     <div className="ml-3 pl-3.5 sm:pl-4 border-l-2 border-dashed border-blue-500/30 dark:border-blue-800/40 space-y-1.5 py-0.5">
-                      {rep.activities && rep.activities.map((act) => (
-                        <div
-                          key={act.id}
-                          className="flex flex-wrap items-center justify-between gap-2.5 py-1.5 px-3 rounded-xl border border-[var(--border-soft)]/50 bg-[var(--surface-muted)]/20 text-xs"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="text-[var(--text-muted)] font-mono font-bold text-xs select-none">
-                              └─
-                            </span>
-                            <span className="font-bold text-[var(--text-primary)]">
-                              Aktivitas #{act.activityOrder}
-                            </span>
-                            <span className="text-[11px] font-mono text-[var(--text-muted)]">
-                              (⏱ {act.startTimeText} - {act.endTimeText})
-                            </span>
-                            <span className="text-[var(--text-muted)] truncate max-w-xs sm:max-w-md">
-                              • {act.activityDescription}
-                            </span>
-                          </div>
+                      {rep.activities && rep.activities.map((act) => {
+                        const actLiveState = liveActivityStates[act.id];
+                        const isActMigrating =
+                          migrating &&
+                          (actLiveState === "migrating" || liveProgress?.currentActivityId === act.id);
+                        const isActFailed = actLiveState === "failed" || (!isDone && isFailed);
+                        const isActDone =
+                          actLiveState === "done" ||
+                          isDone ||
+                          (act.isSynced && !isActMigrating && !isActFailed);
 
-                          <div className="flex items-center gap-1.5 text-[10px] font-bold">
-                            <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">
-                              📷 {act.photosCount} Foto
-                            </span>
-                            <span className={`px-1.5 py-0.5 rounded ${act.isSynced ? "bg-emerald-500/15 text-emerald-500" : "bg-amber-500/15 text-amber-500"}`}>
-                              {act.isSynced ? "Tersinkron" : "Antrean"}
-                            </span>
+                        return (
+                          <div
+                            key={act.id}
+                            className={`flex flex-wrap items-center justify-between gap-2.5 py-1.5 px-3 rounded-xl border text-xs transition ${
+                              isActMigrating
+                                ? "border-blue-500/40 bg-blue-500/10"
+                                : isActFailed
+                                  ? "border-red-500/30 bg-red-500/5"
+                                  : isActDone
+                                    ? "border-emerald-500/30 bg-emerald-500/5"
+                                    : "border-[var(--border-soft)]/50 bg-[var(--surface-muted)]/20"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-[var(--text-muted)] font-mono font-bold text-xs select-none">
+                                └─
+                              </span>
+                              <span className="font-bold text-[var(--text-primary)]">
+                                Aktivitas #{act.activityOrder}
+                              </span>
+                              <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                                (⏱ {act.startTimeText} - {act.endTimeText})
+                              </span>
+                              <span className="text-[var(--text-muted)] truncate max-w-xs sm:max-w-md">
+                                • {act.activityDescription}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 text-[10px] font-bold">
+                              <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">
+                                📷 {act.photosCount} Foto
+                              </span>
+                              {isActMigrating ? (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-500 flex items-center gap-1 animate-pulse">
+                                  <SpinnerIcon className="h-2.5 w-2.5 animate-spin" />
+                                  <span>Memproses...</span>
+                                </span>
+                              ) : isActFailed ? (
+                                <span className="px-1.5 py-0.5 rounded bg-red-500/15 text-red-500">
+                                  Gagal ✕
+                                </span>
+                              ) : isActDone ? (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500">
+                                  ✓ Tersinkron
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500">
+                                  Antrean
+                                </span>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 );
@@ -1681,7 +2367,8 @@ export function MediaMigrationSubpanel(props: {
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

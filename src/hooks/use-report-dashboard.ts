@@ -21,6 +21,7 @@ import {
 import { OFFLINE_EMERGENCY_MODE } from "../config/app-mode";
 import { getNextWorkDay } from "../lib/holidays";
 import { supabase, legacySupabase, getClientForUrl } from "../lib/supabase";
+import { recordAuditEvent, setAuditActorHint } from "../lib/audit-log-service";
 import { warmUpExcelTemplateCache } from "../lib/excel/cacheManager";
 import { generateDailyReportExcel } from "../lib/excel/excelGenerator";
 import {
@@ -658,6 +659,33 @@ export function useReportDashboard() {
     }
     setUserAuthLoading(false);
   }, []);
+
+  useEffect(() => {
+    if (adminSession) {
+      setAuditActorHint({
+        role: "admin",
+        label: adminSession.profile?.fullName || adminSession.user?.email || "Admin",
+        adminId: adminSession.user?.id || null,
+        userName: userSession?.fullName || null,
+      });
+      return;
+    }
+    if (userSession) {
+      setAuditActorHint({
+        role: "user",
+        label: userSession.fullName,
+        adminId: null,
+        userName: userSession.fullName,
+      });
+      return;
+    }
+    setAuditActorHint({
+      role: "anonymous",
+      label: "Pengguna umum",
+      adminId: null,
+      userName: null,
+    });
+  }, [adminSession, userSession]);
 
   useEffect(() => {
     if (userSession) {
@@ -1858,6 +1886,22 @@ export function useReportDashboard() {
     const toast = openProgressToast("Menyiapkan export Excel", [{ id: "prepare", label: "Menyiapkan" }, { id: "mapping", label: "Memetakan" }, { id: "images", label: "Memproses" }, { id: "build", label: "Menyusun" }, { id: "download", label: "Unduh" }]);
     try {
       await generateDailyReportExcel({ report, template: activeExcelTemplate, pendingPhotos: report.id === "preview" ? pendingPhotos : undefined, onStage: (s, d) => toast.update(s, d) });
+      void recordAuditEvent({
+        category: "report",
+        event: "report.export.excel",
+        title: "Export laporan Excel",
+        actionType: "export",
+        reportId: report.id === "preview" ? null : report.id,
+        targetDb: report.databaseAccount === "legacy" ? "legacy" : report.id === "preview" ? "local" : "primary",
+        targetLabel: `${report.nama} (${report.reportDate})`,
+        reportMeta: {
+          id: report.id === "preview" ? null : report.id,
+          reporterName: report.nama,
+          reportDate: report.reportDate,
+          tim: report.tim,
+        },
+        summary: `Laporan ${report.nama} tanggal ${report.reportDate} diekspor ke Excel`,
+      });
       toast.close();
     } catch (err) { logSafeError(err, "Dashboard/Export"); await showError("Export Excel gagal", "Terjadi masalah saat membuat file Excel."); }
     finally { setExcelExportingReportId(null); }
@@ -1892,6 +1936,23 @@ export function useReportDashboard() {
         }
       }
       toast.close();
+      const totalActivitiesCount = reportsToExport.reduce((s, r) => s + (r.activities?.length || 0), 0);
+      const uniqueUsers = deduplicateReporterNames(reportsToExport.map((r) => r.nama));
+      void recordAuditEvent({
+        category: "privilege",
+        event: "report.bulk_export.excel",
+        title: "Export massal laporan Excel",
+        actionType: "export",
+        targetLabel: `${reportsToExport.length} laporan (${uniqueUsers.length} petugas)`,
+        summary: `Export massal ${reportsToExport.length} laporan (${totalActivitiesCount} aktivitas, ${uniqueUsers.length} petugas) ke Excel selesai`,
+        details: {
+          reportsCount: reportsToExport.length,
+          totalActivitiesCount,
+          usersCount: uniqueUsers.length,
+          userNamesSample: uniqueUsers.slice(0, 15),
+          exportedReportsSample: reportsToExport.slice(0, 15).map((r) => `${r.reportDate} - ${r.nama}`),
+        },
+      });
       await showSuccess("Export selesai", `${reportsToExport.length} laporan berhasil diproses.`);
     } catch (err) {
       logSafeError(err, "Dashboard/BulkExport");
@@ -1930,7 +1991,25 @@ export function useReportDashboard() {
       });
 
       toast.close();
-      const uniqueUsers = deduplicateReporterNames(backupReports.map((r) => r.nama)).length;
+      const uniqueUsersList = deduplicateReporterNames(backupReports.map((r) => r.nama));
+      const uniqueUsers = uniqueUsersList.length;
+      const totalActivitiesCount = backupReports.reduce((s, r) => s + (r.activities?.length || 0), 0);
+      void recordAuditEvent({
+        category: "privilege",
+        event: "backup.export.excel",
+        title: "Unduh cadangan perangkat Excel",
+        actionType: "export",
+        targetDb: "local",
+        targetLabel: `${backupReports.length} laporan (${uniqueUsers} petugas)`,
+        summary: `Unduh cadangan perangkat Excel: ${backupReports.length} laporan (${totalActivitiesCount} aktivitas, ${uniqueUsers} petugas)`,
+        details: {
+          reportsCount: backupReports.length,
+          totalActivitiesCount,
+          usersCount: uniqueUsers,
+          userNamesSample: uniqueUsersList.slice(0, 15),
+          exportedReportsSample: backupReports.slice(0, 15).map((r) => `${r.reportDate} - ${r.nama}`),
+        },
+      });
       await showSuccess(
         "Unduhan selesai",
         `Cadangan perangkat (${backupReports.length} laporan untuk ${uniqueUsers} petugas) berhasil diunduh dalam file Excel.`,
@@ -1982,7 +2061,26 @@ export function useReportDashboard() {
       });
 
       toast.close();
-      const uniqueUsers = deduplicateReporterNames(backupReports.map((r) => r.nama)).length;
+      const uniqueUsersList = deduplicateReporterNames(backupReports.map((r) => r.nama));
+      const uniqueUsers = uniqueUsersList.length;
+      const totalActivitiesCount = backupReports.reduce((s, r) => s + (r.activities?.length || 0), 0);
+      void recordAuditEvent({
+        category: "privilege",
+        event: "backup.export.json",
+        title: "Unduh cadangan perangkat JSON",
+        actionType: "export",
+        targetDb: "local",
+        targetLabel: `${backupReports.length} laporan (${uniqueUsers} petugas)`,
+        summary: `Unduh cadangan perangkat JSON: ${backupReports.length} laporan (${totalActivitiesCount} aktivitas, ${uniqueUsers} petugas)`,
+        details: {
+          reportsCount: backupReports.length,
+          totalActivitiesCount,
+          usersCount: uniqueUsers,
+          userFilter: userFilter || null,
+          userNamesSample: uniqueUsersList.slice(0, 15),
+          exportedReportsSample: backupReports.slice(0, 15).map((r) => `${r.reportDate} - ${r.nama}`),
+        },
+      });
       await showSuccess(
         "Unduhan berhasil",
         `Cadangan JSON (${backupReports.length} laporan untuk ${uniqueUsers} petugas) berhasil diunduh.`,
@@ -2030,6 +2128,35 @@ export function useReportDashboard() {
 
       toast.close();
 
+      const writtenReportsCount =
+        (result.newReportsCount ?? 0) + (result.updatedReportsCount ?? 0);
+      const effectiveWritten =
+        writtenReportsCount > 0 || result.skippedReportsCount !== undefined
+          ? writtenReportsCount
+          : result.uploadedReportsCount;
+
+      await recordAuditEvent({
+        category: "privilege",
+        event: "backup.upload.database",
+        title: "Upload cadangan ke database",
+        actionType: "create",
+        targetDb: "primary",
+        targetLabel: `${effectiveWritten} laporan tertulis (${result.uploadedActivitiesCount} aktivitas)`,
+        summary: `Upload cadangan: ${effectiveWritten} laporan tertulis (${result.newReportsCount ?? 0} baru, ${result.updatedReportsCount ?? 0} ditimpa, ${result.skippedReportsCount ?? 0} dilewati), ${result.uploadedActivitiesCount} aktivitas, ${result.uploadedPhotosCount ?? 0} foto${result.errors.length > 0 ? `, ${result.errors.length} gagal` : ""}`,
+        details: {
+          writtenReportsCount: effectiveWritten,
+          newReportsCreated: result.newReportsCount ?? 0,
+          existingReportsUpdated: result.updatedReportsCount ?? 0,
+          skippedConflictCount: result.skippedReportsCount ?? 0,
+          uploadedActivitiesCount: result.uploadedActivitiesCount,
+          uploadedPhotosCount: result.uploadedPhotosCount ?? 0,
+          failedCount: result.errors.length,
+          writtenReportsSample: result.writtenReportsSample || [],
+          skippedReportsSample: result.skippedReportsSample || [],
+          errorsSample: result.errors.slice(0, 10),
+        },
+      });
+
       if (result.uploadedReportsCount > 0) {
         await loadDashboardData();
         await showSuccess(
@@ -2072,6 +2199,22 @@ export function useReportDashboard() {
         format ?? paperFormat,
         report.id === "preview" ? pendingPhotos : undefined,
       );
+      void recordAuditEvent({
+        category: "report",
+        event: "report.print",
+        title: "Cetak dokumen laporan",
+        actionType: "export",
+        reportId: report.id === "preview" ? null : report.id,
+        targetDb: report.databaseAccount === "legacy" ? "legacy" : report.id === "preview" ? "local" : "primary",
+        targetLabel: `${report.nama} (${report.reportDate})`,
+        reportMeta: {
+          id: report.id === "preview" ? null : report.id,
+          reporterName: report.nama,
+          reportDate: report.reportDate,
+          tim: report.tim,
+        },
+        summary: `Dokumen laporan ${report.nama} tanggal ${report.reportDate} dicetak (${format ?? paperFormat})`,
+      });
     } catch (err) {
       logSafeError(err, "Dashboard/Print");
       await showError("Print gagal", "Dokumen belum berhasil dibuka.");
@@ -2097,6 +2240,15 @@ export function useReportDashboard() {
         presentationMode,
         includeDivisionHeadOnLastWeek,
       );
+      void recordAuditEvent({
+        category: "privilege",
+        event: "report.print.batch",
+        title: "Cetak massal dokumen laporan",
+        actionType: "export",
+        targetLabel: `${reports.length} laporan`,
+        summary: `Cetak massal ${reports.length} laporan (${presentationMode}, ${format ?? paperFormat})`,
+        details: { count: reports.length, presentationMode, format: format ?? paperFormat },
+      });
     } catch (err) {
       logSafeError(err, "Dashboard/PrintAll");
       await showError("Print Gagal", "Dokumen belum berhasil diproses untuk dicetak.");
@@ -2117,6 +2269,22 @@ export function useReportDashboard() {
         report.id === "preview" ? pendingPhotos : undefined,
         (stageId, detail) => toast.update(stageId, detail),
       );
+      void recordAuditEvent({
+        category: "report",
+        event: "report.export.pdf",
+        title: "Export laporan PDF",
+        actionType: "export",
+        reportId: report.id === "preview" ? null : report.id,
+        targetDb: report.databaseAccount === "legacy" ? "legacy" : report.id === "preview" ? "local" : "primary",
+        targetLabel: `${report.nama} (${report.reportDate})`,
+        reportMeta: {
+          id: report.id === "preview" ? null : report.id,
+          reporterName: report.nama,
+          reportDate: report.reportDate,
+          tim: report.tim,
+        },
+        summary: `Laporan ${report.nama} tanggal ${report.reportDate} diekspor ke PDF (${paperFormat})`,
+      });
       toast.close();
     } catch (err) {
       logSafeError(err, "Dashboard/SaveAsPdf");
@@ -2161,6 +2329,15 @@ export function useReportDashboard() {
         localDraft.pendingPhotos,
         (stageId, detail) => toast.update(stageId, detail),
       );
+      void recordAuditEvent({
+        category: "report",
+        event: "report.export.draft_pdf",
+        title: "Export draft lokal ke PDF",
+        actionType: "export",
+        targetDb: "local",
+        targetLabel: `${localDraft.draft.nama || "Draft"} (${localDraft.draft.reportDate})`,
+        summary: `Draft lokal milik ${localDraft.draft.nama || "Petugas"} tanggal ${localDraft.draft.reportDate} diekspor ke PDF (${paperFormat})`,
+      });
       toast.close();
     } catch (err) {
       logSafeError(err, "Dashboard/ExportLocalDraftPdf");
@@ -2705,12 +2882,28 @@ export function useReportDashboard() {
     if (!(await askConfirmation("Keluar Sesi?", "Apakah Anda yakin ingin keluar dari sesi petugas?", "Ya, Keluar"))) {
       return;
     }
+    const previousUser = userSession;
     setUserSession(null);
     if (typeof window !== "undefined") {
       window.localStorage.removeItem("silahar:user-session");
     }
     setDraft((current) => normalizeDraft({ ...current, nama: "" }));
     setViewRaw(checkReportActionsBlocked() ? "history" : "entry");
+    if (previousUser?.fullName) {
+      void recordAuditEvent({
+        category: "user",
+        event: "user.logout",
+        title: "Petugas logout",
+        actionType: "update",
+        targetLabel: previousUser.fullName,
+        summary: `Petugas ${previousUser.fullName} keluar dari sesi`,
+        actor: {
+          role: "user",
+          label: previousUser.fullName,
+          userName: previousUser.fullName,
+        },
+      });
+    }
     await showSuccess("Logout Berhasil", "Sesi Anda telah ditutup.");
   }
 

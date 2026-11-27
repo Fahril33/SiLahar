@@ -12,6 +12,7 @@ import { BulkUploadPanel } from "./admin/bulk-upload-panel";
 import { UserProfilePanel } from "./admin/user-profile-panel";
 import { MediaSettingsPanel } from "./admin/media-settings-panel";
 import { DatabaseMigrationPanel } from "./admin/database-migration-panel";
+import { AuditLogsPanel } from "./admin/audit-logs-panel";
 import { SettingsNavigation, getSettingsSection, loadSettingsSection, type AdminSection } from "./admin/settings-navigation";
 import "../styles/admin-settings.css";
 
@@ -120,6 +121,9 @@ export function AdminDashboardView(props: AdminDashboardViewProps) {
                 adminSession={props.adminSession}
                 onReloadReports={props.onReloadReports}
               />
+            )}
+            {activeSection === "logs" && (
+              <AuditLogsPanel adminSession={props.adminSession} />
             )}
           </div>
         </div>

@@ -1,6 +1,7 @@
 import type { ExcelReportTemplate } from "../types/excel-template";
 import { supabase, getSettingsSupabaseClients } from "./supabase";
 import { logSafeError } from "./logger";
+import { recordAuditEvent } from "./audit-log-service";
 import { getWitaToday } from "./time";
 
 const EXCEL_TEMPLATE_BUCKET = "report-excel-templates";
@@ -148,6 +149,19 @@ export async function uploadExcelReportTemplate(
     await supabase.storage.from(EXCEL_TEMPLATE_BUCKET).remove([storagePath]);
     throw insertError;
   }
+
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.excel_template.upload",
+    title: "Template Excel diunggah",
+    actionType: "create",
+    targetLabel: normalizedName,
+    after: {
+      templateName: normalizedName,
+      cacheVersion: normalizedVersion,
+    },
+    summary: `Template Excel baru "${normalizedName}" (versi ${normalizedVersion}) diunggah`,
+  });
 }
 
 export async function activateExcelReportTemplate(templateId: string) {
@@ -162,6 +176,16 @@ export async function activateExcelReportTemplate(templateId: string) {
   if (error) {
     throw error;
   }
+
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.excel_template.activate",
+    title: "Template Excel diaktifkan",
+    actionType: "update",
+    targetLabel: templateId,
+    after: { activeTemplateId: templateId },
+    summary: `Mengaktifkan template Excel (${templateId}) sebagai template utama`,
+  });
 }
 
 export async function updateExcelReportTemplateMetadata(
@@ -191,6 +215,20 @@ export async function updateExcelReportTemplateMetadata(
   if (error) {
     throw error;
   }
+
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.excel_template.rename",
+    title: "Metadata template Excel diubah",
+    actionType: "update",
+    targetLabel: normalizedName,
+    after: {
+      templateId,
+      templateName: normalizedName,
+      cacheVersion: normalizedVersion,
+    },
+    summary: `Template Excel (${templateId.slice(0, 8)}) diubah menjadi "${normalizedName}" (${normalizedVersion})`,
+  });
 }
 
 export async function deleteExcelReportTemplate(template: ExcelReportTemplate) {
@@ -218,4 +256,14 @@ export async function deleteExcelReportTemplate(template: ExcelReportTemplate) {
   if (removeStorageError) {
     logSafeError(removeStorageError, "Library/DeleteExcelStorage");
   }
+
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.excel_template.delete",
+    title: "Template Excel dihapus",
+    actionType: "delete",
+    targetLabel: template.templateName,
+    summary: `Template Excel "${template.templateName}" dihapus dari sistem`,
+    details: { templateId: template.id, storagePath: template.storagePath },
+  });
 }

@@ -11,6 +11,7 @@ import type {
 import { correlateMedia, isStorageImage, normalizeStoragePath } from "./media-utils";
 import { optimizeReportImage } from "./image-optimizer";
 import { getActiveAdminSession } from "./report-service";
+import { recordAuditEvent } from "./audit-log-service";
 import {
   createIsolatedSupabaseClient,
   getReadSupabaseClients,
@@ -343,6 +344,28 @@ export async function deleteMediaImages(
     }
     onProgress?.(Math.min(offset + batch.length, latest.length), latest.length);
   }
+  if (deleted.length > 0) {
+    await recordAuditEvent({
+      category: "privilege",
+      event: "media.audit.delete",
+      title: "Hapus file media dari Audit Media",
+      actionType: "delete",
+      targetDb: account,
+      targetLabel: `${bucket.id} (${deleted.length} file)`,
+      summary: `Admin menghapus ${deleted.length} file dari bucket ${bucket.id} (${account})${failed.length > 0 ? `, ${failed.length} gagal` : ""}`,
+      details: {
+        bucketId: bucket.id,
+        deletedCount: deleted.length,
+        failedCount: failed.length,
+        account,
+      },
+      actor: {
+        role: "admin",
+        label: session.profile?.fullName || session.user?.email || "Admin",
+        adminId: session.user.id,
+      },
+    });
+  }
   return { deleted, failed };
 }
 
@@ -557,6 +580,22 @@ export async function compressAndOverwriteMediaImages(
       await new Promise((resolve) => setTimeout(resolve, 16));
     }
   }
+
+  await recordAuditEvent({
+    category: "privilege",
+    event: "media.storage.compress",
+    title: "Kompresi gambar storage dijalankan",
+    actionType: "update",
+    targetDb: account,
+    targetLabel: `${processed.length} dikompresi · ${skipped.length} dilewati`,
+    summary: `Kompresi media (${account}): ${processed.length} berhasil, ${skipped.length} dilewati, ${failed.length} gagal (hemat ${Math.round(totalSavedBytes / 1024)} KB)`,
+    details: {
+      processedCount: processed.length,
+      skippedCount: skipped.length,
+      failedCount: failed.length,
+      savedBytes: totalSavedBytes,
+    },
+  });
 
   return { processed, skipped, failed, savedBytes: totalSavedBytes, results };
 }

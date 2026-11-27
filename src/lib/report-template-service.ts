@@ -1,5 +1,6 @@
 import { fallbackReportTemplateConfig } from "./report-template-defaults";
 import { supabase, getSettingsSupabaseClients, requirePrimarySupabaseClient } from "./supabase";
+import { recordAuditEvent } from "./audit-log-service";
 import type { TeamType, TeamTypeDraft } from "../types/team-type";
 import type {
   ReportTemplateApprover,
@@ -241,6 +242,20 @@ export async function saveTemplateApproverDefaults(
     throw error;
   }
 
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.approvers.update",
+    title: "Penandatangan template diperbarui",
+    actionType: "update",
+    targetLabel: "Pejabat penandatangan",
+    after: {
+      coordinator_trc: drafts.coordinator_team_trc.officialName.trim().toUpperCase(),
+      coordinator_pusdalops: drafts.coordinator_team_pusdalops.officialName.trim().toUpperCase(),
+      division_head: drafts.division_head.officialName.trim().toUpperCase(),
+    },
+    summary: `Default pejabat penandatangan diperbarui (Kabid: ${drafts.division_head.officialName.trim().toUpperCase()})`,
+  });
+
   return fetchActiveReportTemplateConfig();
 }
 
@@ -276,6 +291,16 @@ export async function saveCustomHeaderLines(
       throw rpcErr;
     }
   }
+
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.headers.update",
+    title: "Kop laporan template diperbarui",
+    actionType: "update",
+    targetLabel: "Kop surat template",
+    after: { header_lines: cleanedLines },
+    summary: `Kop laporan template diperbarui (${cleanedLines.length} baris)`,
+  });
 
   return fetchActiveReportTemplateConfig();
 }
@@ -457,6 +482,16 @@ export async function saveTeamTypeHeaderLines(
     }
   }
 
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.team_headers.update",
+    title: "Kop laporan jenis tim diperbarui",
+    actionType: "update",
+    targetLabel: teamTypeId,
+    after: { header_lines: cleanedLines },
+    summary: `Kop laporan untuk tim (${teamTypeId}) diperbarui menjadi ${cleanedLines.length} baris`,
+  });
+
   return fetchTeamTypes();
 }
 
@@ -515,6 +550,21 @@ export async function saveTeamType(draft: TeamTypeDraft): Promise<TeamType[]> {
     }
   }
 
+  await recordAuditEvent({
+    category: "settings",
+    event: draft.id ? "settings.team_type.update" : "settings.team_type.create",
+    title: draft.id ? "Jenis tim diperbarui" : "Jenis tim ditambahkan",
+    actionType: draft.id ? "update" : "create",
+    targetLabel: `${draft.name.trim()} (${draft.code.trim().toUpperCase()})`,
+    after: {
+      code: draft.code.trim().toUpperCase(),
+      name: draft.name.trim(),
+      coordinator: draft.coordinatorName?.trim() || "—",
+      is_default: Boolean(draft.isDefault),
+    },
+    summary: `${draft.id ? "Memperbarui" : "Menambahkan"} jenis tim ${draft.name.trim()} (${draft.code.trim().toUpperCase()})`,
+  });
+
   return fetchTeamTypes();
 }
 
@@ -532,6 +582,15 @@ export async function deleteTeamType(teamTypeId: string) {
       throw updateErr;
     }
   }
+
+  await recordAuditEvent({
+    category: "settings",
+    event: "settings.team_type.delete",
+    title: "Jenis tim dinonaktifkan/dihapus",
+    actionType: "delete",
+    targetLabel: teamTypeId,
+    summary: `Menghapus/menonaktifkan jenis tim (${teamTypeId})`,
+  });
 
   return fetchTeamTypes();
 }

@@ -4,6 +4,8 @@ export type MediaMigrationBucketId = "daily-report-proofs" | "official-signature
 
 export type MediaMigrationKind = "report_photo" | "team_signature" | "approver_signature" | "orphan_storage";
 
+export type MediaMigrationDbPresence = "only_legacy" | "both" | "only_primary";
+
 export type MediaMigrationItemStatus =
   | "pending"
   | "migrating"
@@ -82,7 +84,12 @@ export interface MediaMigrationReportGroup {
   syncedPhotosCount: number;
   needsMigrationCount: number;
   totalBytes: number;
+  lastEditedAt?: string | null;
+  dbPresence?: MediaMigrationDbPresence;
   isReportInTargetDb: boolean;
+  hasSameUserDateInTargetDb?: boolean;
+  targetDbSameUserDateCount?: number;
+  targetDbMatchedReportUpdatedAt?: string | null;
   isReportFullySynced: boolean;
   items: MediaMigrationItem[];
   activities?: MediaMigrationReportActivity[];
@@ -101,9 +108,18 @@ export interface MediaMigrationScanResult {
   scannedAt: string;
 }
 
+export type MediaMigrationExecutionStepState = "pending" | "migrating" | "done" | "failed";
+
 export interface MediaMigrationProgressEvent {
   phase: "scanning" | "migrating" | "done" | "aborted" | "error";
   currentItem?: MediaMigrationItem;
+  currentReportId?: string | null;
+  currentReporterName?: string | null;
+  currentActivityId?: string | null;
+  reportStates?: Record<string, MediaMigrationExecutionStepState>;
+  activityStates?: Record<string, MediaMigrationExecutionStepState>;
+  migratedReportsCount?: number;
+  migratedActivitiesCount?: number;
   completedItems: number;
   totalItems: number;
   transferredBytes: number;
@@ -135,6 +151,7 @@ export interface MediaMigrationOptions {
   endDate?: string;
   skipAlreadySynced?: boolean;
   includeOrphans?: boolean;
+  onlyWithMedia?: boolean;
   concurrency?: number;
   signal?: AbortSignal;
   adminSession?: AdminSessionState | null;

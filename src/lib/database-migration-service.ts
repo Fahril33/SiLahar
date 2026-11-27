@@ -1,4 +1,5 @@
 import { supabase, legacySupabase, supabaseUrl, legacySupabaseUrl } from "./supabase";
+import { recordAuditEvent } from "./audit-log-service";
 
 export interface TableMigrationConfig {
   tableId: string;
@@ -534,6 +535,26 @@ export async function executeDatabaseMigration(
 
   const successTables = results.filter((r) => r.success).length;
   const failedTables = results.filter((r) => !r.success).length;
+
+  await recordAuditEvent({
+    category: "privilege",
+    event: "migration.database.execute",
+    title: "Migrasi struktur database dijalankan",
+    actionType: "update",
+    targetDb: "primary",
+    targetLabel: `${successTables}/${tablesToMigrate.length} tabel · ${totalRowsTransferred} baris`,
+    summary: `Migrasi database selesai: ${totalRowsTransferred} baris tertulis ke ${successTables} tabel (${failedTables} gagal)`,
+    details: {
+      totalTables: tablesToMigrate.length,
+      successTables,
+      failedTables,
+      totalRowsTransferred,
+      tablesBreakdown: results.map(
+        (r) =>
+          `${r.tableName}: ${r.transferredCount} baris (${r.success ? "sukses" : `gagal - ${r.error || "error"}`})`,
+      ),
+    },
+  });
 
   return {
     success: failedTables === 0,

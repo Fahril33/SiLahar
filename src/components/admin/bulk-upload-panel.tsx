@@ -7,6 +7,7 @@ import {
   showInfo,
   showSuccess,
 } from "../../lib/alerts";
+import { recordAuditEvent } from "../../lib/audit-log-service";
 import {
   buildInitialBulkUploadProgressState,
   deleteDeviceBackupReports,
@@ -135,6 +136,25 @@ export function BulkUploadPanel(props: {
       });
       setSelectedActivities(sel);
       setExpandedUsers(expU);
+      const totalActs = parsed.reduce((acc, r) => acc + (r.activities?.length || 0), 0);
+      const parsedUsers = deduplicateReporterNames(parsed.map((r) => r.nama || "Tanpa Nama"));
+      void recordAuditEvent({
+        category: "privilege",
+        event: "backup.import.json",
+        title: "Impor file JSON cadangan",
+        actionType: "create",
+        targetDb: "local",
+        targetLabel: `${file.name} (${parsed.length} laporan)`,
+        summary: `File JSON "${file.name}" dimuat (${parsed.length} laporan, ${totalActs} aktivitas, ${parsedUsers.length} petugas)`,
+        details: {
+          fileName: file.name,
+          fileSizeKB: Math.round(file.size / 1024),
+          parsedReportsCount: parsed.length,
+          totalActivitiesCount: totalActs,
+          usersCount: parsedUsers.length,
+          reportsSample: parsed.slice(0, 15).map((r) => `${r.reportDate} - ${r.nama}`),
+        },
+      });
     } catch (err: any) {
       await showError(
         "Gagal Membaca JSON",
@@ -381,6 +401,22 @@ export function BulkUploadPanel(props: {
     setDeleting(true);
     try {
       await deleteDeviceBackupReports([report.id]);
+      void recordAuditEvent({
+        category: "privilege",
+        event: "backup.local.delete",
+        title: "Hapus cadangan lokal tunggal",
+        actionType: "delete",
+        targetDb: "local",
+        targetLabel: `${report.nama} (${report.reportDate})`,
+        summary: `Menghapus 1 cadangan lokal dari browser: ${report.nama} tanggal ${report.reportDate}`,
+        details: {
+          deletedReportsCount: 1,
+          deletedReportId: report.id,
+          reporterName: report.nama,
+          reportDate: report.reportDate,
+          activitiesCount: report.activities?.length || 0,
+        },
+      });
       await showSuccess("Sukses", "Cadangan laporan berhasil dihapus.");
       await loadFromDevice();
     } catch (err: any) {
@@ -414,9 +450,27 @@ export function BulkUploadPanel(props: {
     );
     if (!confirmed) return;
 
+    const selectedReportsMeta = visibleReports
+      .filter((r) => (selectedActivities[r.id] || []).length > 0)
+      .slice(0, 15)
+      .map((r) => `${r.reportDate} - ${r.nama}`);
+
     setDeleting(true);
     try {
       await deleteDeviceBackupReports(selectedIds);
+      void recordAuditEvent({
+        category: "privilege",
+        event: "backup.local.delete_batch",
+        title: "Hapus massal cadangan lokal",
+        actionType: "delete",
+        targetDb: "local",
+        targetLabel: `${selectedIds.length} cadangan lokal`,
+        summary: `Menghapus ${selectedIds.length} laporan cadangan lokal dari browser`,
+        details: {
+          deletedReportsCount: selectedIds.length,
+          deletedReportsSample: selectedReportsMeta,
+        },
+      });
       await showSuccess(
         "Sukses",
         `${selectedIds.length} cadangan laporan berhasil dihapus.`,
@@ -459,6 +513,29 @@ export function BulkUploadPanel(props: {
     });
     const filename = `cadangan-silahar-${getWitaToday()}-${target.length}-laporan.json`;
     saveAs(blob, filename);
+    const exportedActivitiesCount = target.reduce(
+      (sum, r) => sum + (selectedActivities[r.id]?.length || r.activities?.length || 0),
+      0,
+    );
+    const exportedUsersCount = deduplicateReporterNames(target.map((r) => r.nama)).length;
+    void recordAuditEvent({
+      category: "privilege",
+      event: "backup.export.json_selection",
+      title: "Ekspor JSON cadangan terpilih",
+      actionType: "export",
+      targetDb: "local",
+      targetLabel: `${target.length} laporan (${filename})`,
+      summary: `Mengekspor ${target.length} laporan (${exportedActivitiesCount} aktivitas, ${exportedUsersCount} petugas) dari ${sourceType === "json" ? "file JSON impor" : "cadangan browser"} ke ${filename}`,
+      details: {
+        filename,
+        fileSizeKB: Math.round(blob.size / 1024),
+        sourceType,
+        exportedReportsCount: target.length,
+        exportedActivitiesCount,
+        usersCount: exportedUsersCount,
+        reportsSample: target.slice(0, 15).map((r) => `${r.reportDate} - ${r.nama}`),
+      },
+    });
     void showSuccess(
       "Sukses Export",
       `Berhasil mengunduh JSON cadangan (${target.length} laporan).`,

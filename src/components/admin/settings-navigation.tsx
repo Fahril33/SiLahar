@@ -1,5 +1,11 @@
 export const SETTINGS_GROUPS = [
   {
+    label: "Pemantauan",
+    items: [
+      { id: "logs", label: "Log aktivitas", description: "Pantau seluruh aktivitas user, admin, pengaturan, dan aksi hak khusus sistem.", icon: "M4 6h16M4 10h16M4 14h10M4 18h7" },
+    ],
+  },
+  {
     label: "Umum",
     items: [
       { id: "rules", label: "Aturan laporan", description: "Atur tanggal pengisian, batas foto, dan awal operasional sistem.", icon: "M4 7h16M4 17h16M8 4v6M16 14v6" },

@@ -9,6 +9,7 @@ import {
 } from "./local-report-drafts";
 import { formatWitaDate, formatWitaDateTime, getWitaToday } from "./time";
 import { logSafeError } from "./logger";
+import { getEffectiveReportActor } from "./audit-log-service";
 import {
   deduplicateReporterNames,
   formatReporterNameForDatabase,
@@ -921,6 +922,12 @@ export type BulkUploadResult = {
   success: boolean;
   uploadedReportsCount: number;
   uploadedActivitiesCount: number;
+  newReportsCount?: number;
+  updatedReportsCount?: number;
+  skippedReportsCount?: number;
+  uploadedPhotosCount?: number;
+  writtenReportsSample?: string[];
+  skippedReportsSample?: string[];
   errors: string[];
   progressState?: BulkUploadProgressState;
 };
@@ -1070,6 +1077,13 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
 
   let globalReportCounter = 0;
   let globalActivityCounter = 0;
+  let newReportsCount = 0;
+  let updatedReportsCount = 0;
+  let skippedReportsCount = 0;
+  let uploadedPhotosCount = 0;
+  const writtenReportsSample: string[] = [];
+  const skippedReportsSample: string[] = [];
+  const actor = await getEffectiveReportActor();
 
   // 2. Iterasi bertahap per USER
   for (let uIdx = 0; uIdx < progressState.users.length; uIdx++) {
@@ -1102,6 +1116,10 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
         reportItem.errorMessage = "Dipertahankan (Skip - Data DB lama dipakai)";
         userGroup.completedReports++;
         progressState.uploadedReportsCount++;
+        skippedReportsCount++;
+        if (skippedReportsSample.length < 20) {
+          skippedReportsSample.push(`${reportItem.reportDate} - ${userGroup.userName}`);
+        }
         onProgressStateChange?.({ ...progressState });
         continue;
       }
@@ -1159,6 +1177,7 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
 
         // B. Cek apakah laporan serupa sudah ada di database (berdasarkan reporter_name dan report_date)
         let targetReportId = generateLocalUUID();
+        let existedInDb = false;
         try {
           const { data: existingDbReport } = await supabase
             .from("daily_reports")
@@ -1172,6 +1191,7 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
 
           if (existingDbReport?.id) {
             targetReportId = existingDbReport.id;
+            existedInDb = true;
           } else if (
             report.id &&
             !report.id.startsWith("draft-") &&
@@ -1226,10 +1246,11 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
           approver_division_head_name: report.approverDivisionHead || "",
           approver_division_head_title: report.approverDivisionHeadTitle || "",
           approver_division_head_nip: report.approverDivisionHeadNip || "",
-          created_by_role: "admin",
-          created_by_label: "Admin SiLahar (Bulk Upload Cadangan)",
-          updated_by_role: "admin",
-          updated_by_label: "Admin SiLahar (Bulk Upload Cadangan)",
+          created_by_role: actor.dbRole,
+          created_by_label: actor.label || "Admin (Bulk Upload Cadangan)",
+          updated_by_role: actor.dbRole,
+          updated_by_label: actor.label || "Admin (Bulk Upload Cadangan)",
+          updated_by_admin_id: actor.adminId,
         };
 
         const { error: upsertError } = await supabase
@@ -1297,9 +1318,12 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
 
         if (photoRows.length > 0) {
           try {
-            await supabase
+            const { error: photoErr } = await supabase
               .from("daily_report_activity_photos")
               .insert(photoRows);
+            if (!photoErr) {
+              uploadedPhotosCount += photoRows.length;
+            }
           } catch (photoErr) {
             logSafeError(photoErr, "BulkUpload/InsertPhotos");
           }
@@ -1312,6 +1336,16 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
         progressState.uploadedActivitiesCount += activitiesToUpload.length;
         globalActivityCounter += activitiesToUpload.length;
         progressState.currentActivityIndex = globalActivityCounter;
+        if (existedInDb) {
+          updatedReportsCount++;
+        } else {
+          newReportsCount++;
+        }
+        if (writtenReportsSample.length < 25) {
+          writtenReportsSample.push(
+            `${reportItem.reportDate} - ${userGroup.userName} (${activitiesToUpload.length} akt${existedInDb ? ", ditimpa" : ", baru"})`,
+          );
+        }
       } catch (err: any) {
         logSafeError(
           err,
@@ -1352,6 +1386,12 @@ export async function bulkUploadDeviceBackupReportsToDatabase(params: {
     success: progressState.uploadedReportsCount > 0,
     uploadedReportsCount: progressState.uploadedReportsCount,
     uploadedActivitiesCount: progressState.uploadedActivitiesCount,
+    newReportsCount,
+    updatedReportsCount,
+    skippedReportsCount,
+    uploadedPhotosCount,
+    writtenReportsSample,
+    skippedReportsSample,
     errors: progressState.errors,
     progressState,
   };

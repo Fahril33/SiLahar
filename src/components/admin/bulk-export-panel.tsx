@@ -3,6 +3,7 @@ import {
   askConfirmation,
   showInfo
 } from "../../lib/alerts";
+import { recordAuditEvent } from "../../lib/audit-log-service";
 import {
   buildInitialBulkPdfProgressState,
   executeBulkPdfDownload,
@@ -370,6 +371,26 @@ export function BulkExportPanel(props: {
           },
           pdfEngine,
         );
+        void recordAuditEvent({
+          category: "privilege",
+          event: "report.export.pdf_weekly",
+          title: "Unduh massal PDF mingguan",
+          actionType: "export",
+          targetDb: "local",
+          targetLabel: `${result.downloadedCount} file PDF (${weeklyUserGroups.length} petugas)`,
+          summary: `Export PDF mingguan (${pdfEngine}, ${paperFormat.toUpperCase()}): ${result.downloadedCount} file diunduh dari ${selectedReportsCount} laporan (${selectedActivitiesCount} aktivitas)${result.errors.length > 0 ? `, ${result.errors.length} gagal` : ""}`,
+          details: {
+            mode: "weekly",
+            engine: pdfEngine,
+            paperFormat: paperFormat.toUpperCase(),
+            downloadedFilesCount: result.downloadedCount,
+            selectedReportsCount,
+            selectedActivitiesCount,
+            usersCount: weeklyUserGroups.length,
+            failedCount: result.errors.length,
+            errorsSample: result.errors.slice(0, 10),
+          },
+        });
         setPdfResult(result);
         if (result.success) {
           setExportProgressState((prev) =>
@@ -466,6 +487,26 @@ export function BulkExportPanel(props: {
           },
           pdfEngine,
         );
+        void recordAuditEvent({
+          category: "privilege",
+          event: "report.export.pdf_monthly",
+          title: "Unduh massal PDF bulanan",
+          actionType: "export",
+          targetDb: "local",
+          targetLabel: `${result.downloadedCount} file PDF (${monthlyUserGroups.length} petugas)`,
+          summary: `Export PDF bulanan (${pdfEngine}, ${paperFormat.toUpperCase()}): ${result.downloadedCount} file diunduh dari ${selectedReportsCount} laporan (${selectedActivitiesCount} aktivitas)${result.errors.length > 0 ? `, ${result.errors.length} gagal` : ""}`,
+          details: {
+            mode: "monthly",
+            engine: pdfEngine,
+            paperFormat: paperFormat.toUpperCase(),
+            downloadedFilesCount: result.downloadedCount,
+            selectedReportsCount,
+            selectedActivitiesCount,
+            usersCount: monthlyUserGroups.length,
+            failedCount: result.errors.length,
+            errorsSample: result.errors.slice(0, 10),
+          },
+        });
         setPdfResult(result);
         if (result.success) {
           setExportProgressState((prev) =>
@@ -553,6 +594,26 @@ export function BulkExportPanel(props: {
         },
         pdfEngine,
       );
+      void recordAuditEvent({
+        category: "privilege",
+        event: "report.export.pdf_bulk_daily",
+        title: "Unduh massal PDF harian",
+        actionType: "export",
+        targetDb: "local",
+        targetLabel: `${result.downloadedCount} file PDF (${selectedUsersCount} petugas)`,
+        summary: `Export PDF massal (${pdfEngine}, ${paperFormat.toUpperCase()}): ${result.downloadedCount}/${selectedReportsCount} file PDF diunduh (${selectedActivitiesCount} aktivitas)${result.errors.length > 0 ? `, ${result.errors.length} gagal` : ""}`,
+        details: {
+          mode: "daily",
+          engine: pdfEngine,
+          paperFormat: paperFormat.toUpperCase(),
+          downloadedFilesCount: result.downloadedCount,
+          selectedReportsCount,
+          selectedActivitiesCount,
+          usersCount: selectedUsersCount,
+          failedCount: result.errors.length,
+          errorsSample: result.errors.slice(0, 10),
+        },
+      });
       setPdfResult(result);
       if (result.success) {
         setExportProgressState((prev) =>
