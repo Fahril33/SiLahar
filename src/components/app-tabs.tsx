@@ -62,10 +62,12 @@ export function AppTabs({
   view,
   onChange,
   userSession,
+  reportAccessLocked = false,
 }: {
   view: View;
   onChange: (view: View) => void;
   userSession?: any;
+  reportAccessLocked?: boolean;
 }) {
   const navRef = useRef<HTMLElement | null>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -151,33 +153,38 @@ export function AppTabs({
       }
     >
       <span className="app-tabs-slider" aria-hidden="true" />
-      {TABS.map((tab) => (
-        <button
-          key={tab.key}
-          ref={(element) => {
-            tabRefs.current[tab.key] = element;
-          }}
-          type="button"
-          onClick={() => onChange(tab.key)}
-          aria-label={tab.label}
-          className={`app-tabs-button ${
-            isTabActive(tab.key)
-              ? "app-tabs-button-active"
-              : "app-tabs-button-idle"
-          }`}
-        >
-          <span className="app-tabs-icon lg:hidden" aria-hidden="true">
-            {tab.icon}
-          </span>
-          <span
-            className={`app-tabs-label ${
-              isTabActive(tab.key) ? "inline" : "hidden lg:inline"
-            }`}
+      {TABS.map((tab) => {
+        const isLockedEntry = tab.key === "entry" && reportAccessLocked;
+        return (
+          <button
+            key={tab.key}
+            ref={(element) => {
+              tabRefs.current[tab.key] = element;
+            }}
+            type="button"
+            onClick={() => onChange(tab.key)}
+            aria-label={isLockedEntry ? `${tab.label} (Dibatasi)` : tab.label}
+            title={isLockedEntry ? "Akses laporan sedang dibatasi oleh Admin" : undefined}
+            className={`app-tabs-button ${
+              isTabActive(tab.key)
+                ? "app-tabs-button-active"
+                : "app-tabs-button-idle"
+            } ${isLockedEntry ? "opacity-65" : ""}`}
           >
-            {tab.label}
-          </span>
-        </button>
-      ))}
+            <span className="app-tabs-icon lg:hidden" aria-hidden="true">
+              {tab.icon}
+            </span>
+            <span
+              className={`app-tabs-label ${
+                isTabActive(tab.key) ? "inline" : "hidden lg:inline"
+              }`}
+            >
+              {tab.label}
+              {isLockedEntry ? " 🔒" : ""}
+            </span>
+          </button>
+        );
+      })}
     </nav>
   );
 }

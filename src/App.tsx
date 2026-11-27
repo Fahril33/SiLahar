@@ -233,11 +233,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (dashboard.view !== "entry" || !isDesktopLayout)
+    if (dashboard.view !== "entry" || dashboard.isReportActionsBlocked || !isDesktopLayout)
       setNavbarPosition("top");
-  }, [dashboard.view, isDesktopLayout]);
+  }, [dashboard.view, dashboard.isReportActionsBlocked, isDesktopLayout]);
 
-  const canMoveNavbar = dashboard.view === "entry" && isDesktopLayout;
+  const canMoveNavbar =
+    dashboard.view === "entry" && !dashboard.isReportActionsBlocked && isDesktopLayout;
 
   function handleMoveNavbar() {
     if (!canMoveNavbar) return;
@@ -260,7 +261,7 @@ export default function App() {
     <div className="relative flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-soft)] bg-[var(--surface-panel)]/50 p-3 backdrop-blur-md">
       {navbarMotionLine}
       <div className="flex flex-1 items-center gap-2 overflow-x-auto min-w-0 hide-scrollbar">
-        {dashboard.view === "entry" && (
+        {dashboard.view === "entry" && !dashboard.isReportActionsBlocked && (
           <button
             type="button"
             onClick={() => dashboard.setSearchOpen(!dashboard.searchOpen)}
@@ -271,7 +272,12 @@ export default function App() {
           </button>
         )}
         <div className="min-w-0 flex-1">
-          <AppTabs view={dashboard.view} onChange={dashboard.setView} userSession={dashboard.userSession} />
+          <AppTabs
+            view={dashboard.view}
+            onChange={dashboard.setView}
+            userSession={dashboard.userSession}
+            reportAccessLocked={dashboard.isReportActionsBlocked}
+          />
         </div>
       </div>
       <div className="flex shrink-0 items-center justify-end gap-2">
@@ -344,7 +350,7 @@ export default function App() {
               />
             </div>
             <div className="flex flex-row items-center gap-2 lg:min-w-0 lg:gap-3">
-              {dashboard.view === "entry" && (
+              {dashboard.view === "entry" && !dashboard.isReportActionsBlocked && (
                 <button
                   type="button"
                   onClick={() => dashboard.setSearchOpen(!dashboard.searchOpen)}
@@ -354,9 +360,14 @@ export default function App() {
                 </button>
               )}
               <div className="min-w-0 flex-1 lg:flex-none">
-                <AppTabs view={dashboard.view} onChange={dashboard.setView} userSession={dashboard.userSession} />
+                <AppTabs
+                  view={dashboard.view}
+                  onChange={dashboard.setView}
+                  userSession={dashboard.userSession}
+                  reportAccessLocked={dashboard.isReportActionsBlocked}
+                />
               </div>
-              {dashboard.view === "entry" && (
+              {dashboard.view === "entry" && !dashboard.isReportActionsBlocked && (
                 <button
                   type="button"
                   onClick={() => dashboard.setSearchOpen(!dashboard.searchOpen)}
@@ -384,7 +395,7 @@ export default function App() {
           </header>
         )}
 
-        {dashboard.view === "entry" ? (
+        {dashboard.view === "entry" && !dashboard.isReportActionsBlocked ? (
           <EntryView
             draft={dashboard.draft}
             userSession={dashboard.userSession}
@@ -499,6 +510,10 @@ export default function App() {
             onHandleDownloadLocalDraftPdf={dashboard.handleExportLocalDraftPdf}
             onOpenSavedDrafts={() => dashboard.setShowDraftsModal(true)}
             onStartNewReportForDate={(date: string) => {
+              if (dashboard.isReportActionsBlocked) {
+                void dashboard.notifyReportActionsBlocked();
+                return;
+              }
               dashboard.change("reportDate", date);
               dashboard.setView("entry");
             }}

@@ -138,6 +138,19 @@
 
 .settings-field-row { display: grid; grid-template-columns: minmax(0, 1fr) 200px; border-top: 1px solid var(--border-soft); }
 .settings-field-row > .field-input { width: 100%; }
+.settings-field-stack {
+  display: grid;
+  gap: 12px;
+  padding: 20px 0 24px;
+  border-top: 1px solid var(--border-soft);
+}
+.settings-textarea {
+  width: 100%;
+  min-height: 88px;
+  resize: vertical;
+  line-height: 1.5;
+}
+.settings-toggle-row + .settings-toggle-row { border-top: 1px solid var(--border-soft); }
 .settings-switch {
   appearance: none;
   flex-shrink: 0;

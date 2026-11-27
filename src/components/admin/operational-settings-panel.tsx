@@ -1,4 +1,5 @@
 import type { FormEvent } from "react";
+import { DEFAULT_REPORT_ACTION_BLOCK_MESSAGE } from "../../types/report-rules";
 import { SettingsCard, SettingsToggle } from "./settings-ui";
 import { SpinnerIcon } from "./shared";
 import type { AdminDashboardViewProps } from "./types";
@@ -30,6 +31,32 @@ export function OperationalSettingsPanel(props: AdminDashboardViewProps) {
           disabled={props.adminSubmitting}
           onChange={(checked) => props.onChangeAdminRule("allowAnyReportDate", checked)}
         />
+        <SettingsToggle
+          label="Batasi akses halaman & aksi laporan petugas"
+          description="Jika aktif, petugas tidak dapat masuk ke halaman Laporan maupun melakukan aksi pengisian/edit/simpan laporan dan akan menerima dialog informasi."
+          checked={props.adminRuleDraft.blockReportActions}
+          disabled={props.adminSubmitting}
+          onChange={(checked) => props.onChangeAdminRule("blockReportActions", checked)}
+        />
+        <div className="settings-field-stack">
+          <label htmlFor="report-action-block-message">
+            <span className="settings-label">Pesan informasi pembatasan untuk user</span>
+            <span className="settings-hint block">
+              Pesan yang ditampilkan pada dialog informasi ketika petugas mencoba mengakses halaman atau aksi laporan. Kosongkan untuk memakai pesan bawaan.
+            </span>
+          </label>
+          <textarea
+            id="report-action-block-message"
+            rows={3}
+            disabled={props.adminSubmitting}
+            placeholder={DEFAULT_REPORT_ACTION_BLOCK_MESSAGE}
+            value={props.adminRuleDraft.reportActionBlockMessage}
+            onChange={(event) =>
+              props.onChangeAdminRule("reportActionBlockMessage", event.target.value)
+            }
+            className="field-input settings-textarea"
+          />
+        </div>
         <div className="settings-field-row">
           <label htmlFor="max-activity-photos">
             <span className="settings-label">Batas foto per aktivitas</span>

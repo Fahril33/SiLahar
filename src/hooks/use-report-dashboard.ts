@@ -13,7 +13,11 @@ import {
   showSuccess,
 } from "../lib/alerts";
 import { notifyBackgroundTask } from "../lib/background-task-notifier";
-import { type ReportRules, initialReportRules } from "../types/report-rules";
+import {
+  type ReportRules,
+  initialReportRules,
+  resolveReportActionBlockMessage,
+} from "../types/report-rules";
 import { OFFLINE_EMERGENCY_MODE } from "../config/app-mode";
 import { getNextWorkDay } from "../lib/holidays";
 import { supabase, legacySupabase, getClientForUrl } from "../lib/supabase";
@@ -358,7 +362,7 @@ function validateDraftBeforeDatabaseSave(
 }
 
 export function useReportDashboard() {
-  const [view, setView] = useState<View>(() => {
+  const [view, setViewRaw] = useState<View>(() => {
     if (typeof window !== "undefined") {
       const stored = window.localStorage.getItem("silahar:active-view");
       if (stored === "entry" || stored === "history" || stored === "rekap" || stored === "admin") {
@@ -491,13 +495,63 @@ export function useReportDashboard() {
   const reportsRef = useRef(reports);
   const reporterNamesRef = useRef(reporterNames);
   const reportRulesRef = useRef(reportRules);
+  const rulesLoadedRef = useRef(rulesLoaded);
   const adminSessionRef = useRef(adminSession);
+  const adminAuthLoadingRef = useRef(adminAuthLoading);
+  const blockedEntryNoticeShownRef = useRef(false);
   const activeBackgroundUploadRef = useRef<string | null>(null);
 
   useEffect(() => { reportsRef.current = reports; }, [reports]);
   useEffect(() => { reporterNamesRef.current = reporterNames; }, [reporterNames]);
   useEffect(() => { reportRulesRef.current = reportRules; }, [reportRules]);
+  useEffect(() => { rulesLoadedRef.current = rulesLoaded; }, [rulesLoaded]);
   useEffect(() => { adminSessionRef.current = adminSession; }, [adminSession]);
+  useEffect(() => { adminAuthLoadingRef.current = adminAuthLoading; }, [adminAuthLoading]);
+
+  const isReportActionsBlocked =
+    rulesLoaded && !adminAuthLoading && !adminSession && reportRules.blockReportActions;
+
+  function checkReportActionsBlocked(): boolean {
+    return (
+      rulesLoadedRef.current &&
+      !adminAuthLoadingRef.current &&
+      !adminSessionRef.current &&
+      reportRulesRef.current.blockReportActions
+    );
+  }
+
+  async function notifyReportActionsBlocked(): Promise<void> {
+    await askAcknowledge(
+      "Akses Laporan Dibatasi",
+      resolveReportActionBlockMessage(reportRulesRef.current),
+      "Mengerti",
+    );
+  }
+
+  function navigateToView(nextView: View) {
+    if (nextView === "entry" && checkReportActionsBlocked()) {
+      setViewRaw((current) => (current === "entry" ? "history" : current));
+      void notifyReportActionsBlocked();
+      return;
+    }
+    setViewRaw(nextView);
+  }
+
+  useEffect(() => {
+    const canSeeMainShell =
+      OFFLINE_EMERGENCY_MODE.disableLoginRequirement || Boolean(userSession);
+    if (!isReportActionsBlocked) {
+      blockedEntryNoticeShownRef.current = false;
+      return;
+    }
+    if (canSeeMainShell && view === "entry") {
+      setViewRaw("history");
+      if (!blockedEntryNoticeShownRef.current) {
+        blockedEntryNoticeShownRef.current = true;
+        void notifyReportActionsBlocked();
+      }
+    }
+  }, [isReportActionsBlocked, userSession, view]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -559,7 +613,12 @@ export function useReportDashboard() {
           window.localStorage.removeItem("silahar:admin-session-active");
         }
       }
-    }).finally(() => { if (alive) setAdminAuthLoading(false); });
+      adminAuthLoadingRef.current = false;
+      setAdminAuthLoading(false);
+    }).finally(() => {
+      adminAuthLoadingRef.current = false;
+      if (alive) setAdminAuthLoading(false);
+    });
 
     const unsubscribe = subscribeAdminSession((session) => {
       const wasAdmin = Boolean(adminSessionRef.current);
@@ -898,6 +957,8 @@ export function useReportDashboard() {
         ...dbRules,
         systemStartDate: (dbRules.systemStartDate || "").trim(),
       };
+      reportRulesRef.current = effectiveRules;
+      rulesLoadedRef.current = true;
       setReportRules(effectiveRules);
       setRulesLoaded(true);
       setAdminRuleDraft(effectiveRules);
@@ -1401,12 +1462,16 @@ export function useReportDashboard() {
     setLoadedSearchReportId(localDraft.sourceReportId);
     setLoadedSearchSnapshot(localDraft.sourceDraftSnapshot);
     setLoadedLocalDraftId(localDraft.id);
-    setView("entry");
+    setViewRaw("entry");
     await touchLocalReportDraft(localDraft.id);
     await refreshLocalDrafts();
   }
 
   async function handleLoadLocalDraft(draftId: string) {
+    if (checkReportActionsBlocked()) {
+      await notifyReportActionsBlocked();
+      return;
+    }
     const localDraft = await loadLocalReportDraft(draftId);
     if (!localDraft) {
       await showError("Draft tidak ditemukan", "Draft lokal ini sudah tidak tersedia.");
@@ -1455,6 +1520,10 @@ export function useReportDashboard() {
   }
 
   async function handleQueueLocalDraftUpload(draftId: string) {
+    if (checkReportActionsBlocked()) {
+      await notifyReportActionsBlocked();
+      return;
+    }
     const localDraft = await loadLocalReportDraft(draftId);
     if (!localDraft) {
       await showError("Draft tidak ditemukan", "Draft lokal ini sudah tidak tersedia.");
@@ -1568,6 +1637,10 @@ export function useReportDashboard() {
       const localDraft = await loadLocalReportDraft(draftId);
       if (!localDraft) {
         throw new Error("Draft lokal sudah tidak tersedia.");
+      }
+
+      if (checkReportActionsBlocked()) {
+        throw new Error(resolveReportActionBlockMessage(reportRulesRef.current));
       }
 
       const validationError = validateDraftBeforeDatabaseSave(
@@ -1755,6 +1828,10 @@ export function useReportDashboard() {
   }
 
   async function handleLoadEdit(report: Report) {
+    if (checkReportActionsBlocked()) {
+      await notifyReportActionsBlocked();
+      return;
+    }
     if (
       !adminSession &&
       !OFFLINE_EMERGENCY_MODE.forceAllowAnyReportDate &&
@@ -1768,7 +1845,7 @@ export function useReportDashboard() {
     const confirmed = await askConfirmation(reloading ? "Muat ulang data asli?" : "Buka mode edit?", reloading ? "Perubahan yang belum disimpan akan diganti data asli." : `Data ${report.nama} akan dimuat ke form.`, reloading ? "Muat ulang" : "Lanjut edit");
     if (!confirmed) return;
     setEditLoadingReportId(report.id);
-    try { loadReportIntoDraft(report); setView("entry"); } finally { setEditLoadingReportId(null); }
+    try { loadReportIntoDraft(report); setViewRaw("entry"); } finally { setEditLoadingReportId(null); }
   }
 
   async function handleResetDraft() {
@@ -2106,6 +2183,10 @@ export function useReportDashboard() {
   }
 
   async function saveReport() {
+    if (checkReportActionsBlocked()) {
+      await notifyReportActionsBlocked();
+      return;
+    }
     const validationError = validateDraftBeforeDatabaseSave(
       draft,
       pendingPhotos,
@@ -2517,8 +2598,14 @@ export function useReportDashboard() {
         if (activeSession && isSameReporterName(activeSession.fullName, canonicalName)) {
           setUserSession(activeSession);
           setDraft((current) => normalizeDraft({ ...current, nama: activeSession.fullName }));
-          setView("entry");
-          await showSuccess("Sesi Aktif", `Sesi Anda tetap aktif sebagai ${activeSession.fullName}.`);
+          if (checkReportActionsBlocked()) {
+            setViewRaw("history");
+            blockedEntryNoticeShownRef.current = true;
+            await notifyReportActionsBlocked();
+          } else {
+            setViewRaw("entry");
+            await showSuccess("Sesi Aktif", `Sesi Anda tetap aktif sebagai ${activeSession.fullName}.`);
+          }
           return;
         }
 
@@ -2559,8 +2646,14 @@ export function useReportDashboard() {
         }
         return normalizeDraft({ ...current, nama: profile.fullName });
       });
-      setView("entry");
-      await showSuccess("Login Berhasil", `Selamat datang, ${profile.fullName}!`);
+      if (checkReportActionsBlocked()) {
+        setViewRaw("history");
+        blockedEntryNoticeShownRef.current = true;
+        await notifyReportActionsBlocked();
+      } else {
+        setViewRaw("entry");
+        await showSuccess("Login Berhasil", `Selamat datang, ${profile.fullName}!`);
+      }
     } catch (err: any) {
       await showError("Login Gagal", err.message || "Terjadi kesalahan.");
     } finally {
@@ -2593,8 +2686,14 @@ export function useReportDashboard() {
         window.localStorage.setItem("silahar:last-login-username", profile.fullName);
       }
       setDraft((current) => normalizeDraft({ ...current, nama: profile.fullName }));
-      setView("entry");
-      await showSuccess("Pendaftaran Berhasil", `Akun baru ${profile.fullName} telah terdaftar dan login otomatis.`);
+      if (checkReportActionsBlocked()) {
+        setViewRaw("history");
+        blockedEntryNoticeShownRef.current = true;
+        await notifyReportActionsBlocked();
+      } else {
+        setViewRaw("entry");
+        await showSuccess("Pendaftaran Berhasil", `Akun baru ${profile.fullName} telah terdaftar dan login otomatis.`);
+      }
     } catch (err: any) {
       await showError("Pendaftaran Gagal", err.message || "Terjadi kesalahan.");
     } finally {
@@ -2611,7 +2710,7 @@ export function useReportDashboard() {
       window.localStorage.removeItem("silahar:user-session");
     }
     setDraft((current) => normalizeDraft({ ...current, nama: "" }));
-    setView("entry");
+    setViewRaw(checkReportActionsBlocked() ? "history" : "entry");
     await showSuccess("Logout Berhasil", "Sesi Anda telah ditutup.");
   }
 
@@ -2880,7 +2979,8 @@ export function useReportDashboard() {
   async function handleReloadDashboardData() { await loadDashboardData(); }
 
   return {
-    view, setView, paperFormat, setPaperFormat, draft, reports, reporterProfiles, teamTypes,
+    view, setView: navigateToView, isReportActionsBlocked, notifyReportActionsBlocked,
+    paperFormat, setPaperFormat, draft, reports, reporterProfiles, teamTypes,
     activeReportTemplateConfig, notificationSettings, excelTemplates, activeExcelTemplate,
     excelTemplateDraft, selectedExcelTemplateFileName: selectedExcelTemplateFile?.name ?? "",
     adminExcelTemplateDrafts, excelTemplateUploading, excelExportingReportId, pdfExportingReportId, pdfExportingDraftId, bulkExporting, deviceBackupExporting, deviceBackupBulkUploading, editLoadingReportId,

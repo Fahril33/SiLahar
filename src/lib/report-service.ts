@@ -1,5 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { type ReportRules, initialReportRules } from "../types/report-rules";
+import {
+  type ReportRules,
+  initialReportRules,
+  resolveReportActionBlockMessage,
+} from "../types/report-rules";
 import { fallbackReportTemplateConfig } from "./report-template-defaults";
 import { resolveAccountForDate } from "./database-routing-service";
 import type { AdminProfile, AdminSessionState } from "../types/admin";
@@ -778,6 +782,36 @@ export async function fetchReporterDirectoryProfiles() {
   );
 }
 
+type StoredReportRulesValue = {
+  allow_any_report_date?: boolean;
+  max_photos_per_activity?: number;
+  system_start_date?: string;
+  block_report_actions?: boolean;
+  report_action_block_message?: string;
+};
+
+function mapStoredReportRules(val: StoredReportRulesValue): ReportRules {
+  return {
+    allowAnyReportDate: Boolean(val.allow_any_report_date),
+    maxPhotosPerActivity: Math.max(1, Number(val.max_photos_per_activity) || 1),
+    systemStartDate: val.system_start_date || "",
+    blockReportActions: Boolean(val.block_report_actions),
+    reportActionBlockMessage: typeof val.report_action_block_message === "string"
+      ? val.report_action_block_message
+      : "",
+  };
+}
+
+function serializeReportRules(rules: ReportRules): StoredReportRulesValue {
+  return {
+    allow_any_report_date: rules.allowAnyReportDate,
+    max_photos_per_activity: Math.max(1, Number(rules.maxPhotosPerActivity) || 1),
+    system_start_date: rules.systemStartDate || "",
+    block_report_actions: Boolean(rules.blockReportActions),
+    report_action_block_message: (rules.reportActionBlockMessage || "").trim(),
+  };
+}
+
 export async function fetchReportRules(): Promise<ReportRules> {
   const clients = getSettingsSupabaseClients();
   if (clients.length === 0) {
@@ -793,16 +827,7 @@ export async function fetchReportRules(): Promise<ReportRules> {
         .maybeSingle();
 
       if (!settingError && settingData?.value) {
-        const val = settingData.value as {
-          allow_any_report_date?: boolean;
-          max_photos_per_activity?: number;
-          system_start_date?: string;
-        };
-        return {
-          allowAnyReportDate: Boolean(val.allow_any_report_date),
-          maxPhotosPerActivity: Math.max(1, Number(val.max_photos_per_activity) || 1),
-          systemStartDate: val.system_start_date || "",
-        };
+        return mapStoredReportRules(settingData.value as StoredReportRulesValue);
       }
 
       const { data, error } = await client.rpc("get_report_rules");
@@ -810,11 +835,7 @@ export async function fetchReportRules(): Promise<ReportRules> {
         const row = Array.isArray(data) ? data[0] : data;
         const rules = row as ReportRulesRow | null;
         if (rules) {
-          return {
-            allowAnyReportDate: Boolean(rules.allow_any_report_date),
-            maxPhotosPerActivity: Math.max(1, Number(rules.max_photos_per_activity) || 1),
-            systemStartDate: rules.system_start_date || "",
-          };
+          return mapStoredReportRules(rules);
         }
       }
     } catch {
@@ -1120,16 +1141,14 @@ export async function saveReportRulesToDatabase(rules: ReportRules) {
     allowAnyReportDate: rules.allowAnyReportDate ?? false,
     maxPhotosPerActivity: Math.max(1, Number(rules.maxPhotosPerActivity) || 1),
     systemStartDate: rules.systemStartDate || "",
+    blockReportActions: Boolean(rules.blockReportActions),
+    reportActionBlockMessage: (rules.reportActionBlockMessage || "").trim(),
   };
 
   const { error } = await primaryClient.from("app_settings").upsert(
     {
       key: "report_rules",
-      value: {
-        allow_any_report_date: normalizedRules.allowAnyReportDate,
-        max_photos_per_activity: normalizedRules.maxPhotosPerActivity,
-        system_start_date: normalizedRules.systemStartDate,
-      },
+      value: serializeReportRules(normalizedRules),
       updated_at: new Date().toISOString(),
     },
     { onConflict: "key" },
@@ -2128,6 +2147,13 @@ export async function saveReportToDatabase(
   reportRules: ReportRules = initialReportRules,
   onStage?: (stageId: string, detail?: string) => void,
 ) {
+  if (reportRules.blockReportActions) {
+    const activeAdmin = await getActiveAdminSession().catch(() => null);
+    if (!activeAdmin) {
+      throw new Error(resolveReportActionBlockMessage(reportRules));
+    }
+  }
+
   const reportId = existingReport?.id ?? generateUUID();
   const { client: targetClient } = await resolveTargetClientForReport(existingReport, reportId);
 
@@ -2137,11 +2163,10 @@ export async function saveReportToDatabase(
       await targetClient.from("app_settings").upsert(
         {
           key: "report_rules",
-          value: {
-            allow_any_report_date: true,
-            max_photos_per_activity: reportRules.maxPhotosPerActivity || 1,
-            system_start_date: reportRules.systemStartDate || "",
-          },
+          value: serializeReportRules({
+            ...reportRules,
+            allowAnyReportDate: true,
+          }),
           updated_at: new Date().toISOString(),
         },
         { onConflict: "key" },
