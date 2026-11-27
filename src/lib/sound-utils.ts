@@ -101,16 +101,63 @@ export function preloadSounds() {
 }
 
 const USER_SOUND_STORAGE_KEY = "silahar:user-sound-enabled";
+const USER_SESSION_STORAGE_KEY = "silahar:user-session";
 
-export function isUserSoundEnabled(): boolean {
-  if (typeof window === "undefined") return true;
-  const stored = window.localStorage.getItem(USER_SOUND_STORAGE_KEY);
-  return stored === null ? true : stored === "true";
+function resolveActiveUserId(userId?: string | null): string | null {
+  if (userId && userId.trim()) return userId.trim();
+  if (typeof window === "undefined") return null;
+  const raw = window.localStorage.getItem(USER_SESSION_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { id?: string } | null;
+    return parsed?.id && parsed.id.trim() ? parsed.id.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
-export function setUserSoundEnabled(enabled: boolean): void {
+export function getUserSoundPreference(userId?: string | null): boolean | null {
+  if (typeof window === "undefined") return null;
+  const resolvedUserId = resolveActiveUserId(userId);
+  if (resolvedUserId) {
+    const perUserStored = window.localStorage.getItem(
+      `${USER_SOUND_STORAGE_KEY}:${resolvedUserId}`,
+    );
+    if (perUserStored === "true") return true;
+    if (perUserStored === "false") return false;
+  }
+
+  const legacyStored = window.localStorage.getItem(USER_SOUND_STORAGE_KEY);
+  if (legacyStored === "true") return true;
+  if (legacyStored === "false") return false;
+
+  return null;
+}
+
+export function hasUserSoundOverride(userId?: string | null): boolean {
+  return getUserSoundPreference(userId) !== null;
+}
+
+export function isUserSoundEnabled(userId?: string | null): boolean {
+  const preference = getUserSoundPreference(userId);
+  if (preference !== null) {
+    return preference;
+  }
+  return !loadNotificationSettings().disableSoundResponsesForAllUsers;
+}
+
+export function setUserSoundEnabled(enabled: boolean, userId?: string | null): void {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(USER_SOUND_STORAGE_KEY, enabled ? "true" : "false");
+  const resolvedUserId = resolveActiveUserId(userId);
+  if (resolvedUserId) {
+    window.localStorage.setItem(
+      `${USER_SOUND_STORAGE_KEY}:${resolvedUserId}`,
+      enabled ? "true" : "false",
+    );
+    window.localStorage.removeItem(USER_SOUND_STORAGE_KEY);
+  } else {
+    window.localStorage.setItem(USER_SOUND_STORAGE_KEY, enabled ? "true" : "false");
+  }
 }
 
 export function playSound(
@@ -118,24 +165,28 @@ export function playSound(
   settingsOverride?: Partial<NotificationSettings>,
   forcePlay?: boolean,
 ) {
-  if (!forcePlay && !isUserSoundEnabled()) {
-    return;
-  }
-
+  const baseSettings = loadNotificationSettings();
   const notificationSettings = {
-    ...loadNotificationSettings(),
+    ...baseSettings,
     ...settingsOverride,
     success: {
-      ...loadNotificationSettings().success,
+      ...baseSettings.success,
       ...(settingsOverride?.success ?? {}),
     },
     fail: {
-      ...loadNotificationSettings().fail,
+      ...baseSettings.fail,
       ...(settingsOverride?.fail ?? {}),
     },
   };
-  if (notificationSettings.disableSoundResponsesForAllUsers) {
-    return;
+
+  if (!forcePlay) {
+    const userPreference = getUserSoundPreference();
+    if (userPreference === false) {
+      return;
+    }
+    if (userPreference === null && notificationSettings.disableSoundResponsesForAllUsers) {
+      return;
+    }
   }
 
   const config = notificationSettings[type] as NotificationSoundConfig;

@@ -69,7 +69,7 @@ export function SoundSettingsPanel(props: AdminDashboardViewProps) {
                 )}
                 <button
                   type="button"
-                  onClick={() => playSound(type, props.notificationSettings)}
+                  onClick={() => playSound(type, props.notificationSettings, true)}
                   className="btn-secondary justify-self-start"
                   aria-label={`Dengarkan suara ${title.toLowerCase()}`}
                 >

@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   isSameReporterName
 } from "../../lib/reporter-name";
 import {
+  hasUserSoundOverride,
   isUserSoundEnabled,
   playSound,
   setUserSoundEnabled
@@ -34,7 +35,17 @@ export function UserProfilePanel(props: {
   const [name, setName] = useState(props.userSession.fullName);
   const [pass, setPass] = useState(props.userSession.password || "123123123");
   const [showPass, setShowPass] = useState(false);
-  const [soundEnabled, setSoundEnabled] = useState(() => isUserSoundEnabled());
+  const [soundEnabled, setSoundEnabled] = useState(() =>
+    isUserSoundEnabled(props.userSession.id),
+  );
+  const [hasPersonalSoundOverride, setHasPersonalSoundOverride] = useState(() =>
+    hasUserSoundOverride(props.userSession.id),
+  );
+
+  useEffect(() => {
+    setSoundEnabled(isUserSoundEnabled(props.userSession.id));
+    setHasPersonalSoundOverride(hasUserSoundOverride(props.userSession.id));
+  }, [props.userSession.id, activeTab]);
 
   // Bulk Export States for User's Own Reports
   const [keyword, setKeyword] = useState("");
@@ -447,7 +458,8 @@ export function UserProfilePanel(props: {
                   onChange={(e) => {
                     const val = e.target.checked;
                     setSoundEnabled(val);
-                    setUserSoundEnabled(val);
+                    setUserSoundEnabled(val, props.userSession.id);
+                    setHasPersonalSoundOverride(true);
                   }}
                   className="sr-only peer"
                 />
@@ -460,7 +472,9 @@ export function UserProfilePanel(props: {
               <span
                 className={`font-bold px-2.5 py-0.5 rounded-full text-[10px] ${soundEnabled ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-red-500/15 text-red-600 dark:text-red-400"}`}
               >
-                {soundEnabled ? "🔊 Suara Aktif" : "🔇 Suara Dibisukan"}
+                {soundEnabled
+                  ? `🔊 Suara Aktif (${hasPersonalSoundOverride ? "Pribadi" : "Global"})`
+                  : `🔇 Suara Dibisukan (${hasPersonalSoundOverride ? "Pribadi" : "Global"})`}
               </span>
             </div>
           </div>

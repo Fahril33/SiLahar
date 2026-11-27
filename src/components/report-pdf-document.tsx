@@ -9,8 +9,68 @@ import {
   getRegisteredCoordinatorForTeam,
 } from "../lib/report-template-defaults";
 
-export function ReportPdfDocument(props: { report: Report; headerLines?: string[] }) {
-  const { report } = props;
+export interface PreviewPhotoItem {
+  key: string;
+  url: string;
+  fallbackStoragePath?: string;
+  alt: string;
+  activityNo: number;
+  activityDescription: string;
+  timeLabel: string;
+}
+
+/**
+ * Resolves a report photo's displayable URL, falling back to public Supabase storage URL.
+ */
+export function resolveReportPhotoUrl(photo: {
+  publicUrl?: string;
+  storagePath?: string;
+}): string {
+  let photoUrl = photo.publicUrl;
+  if (
+    (!photoUrl ||
+      photoUrl.trim() === "" ||
+      photoUrl.includes("undefined")) &&
+    photo.storagePath &&
+    supabase
+  ) {
+    const { data } = supabase.storage
+      .from("daily-report-proofs")
+      .getPublicUrl(photo.storagePath);
+    photoUrl = data?.publicUrl || "";
+  }
+  return photoUrl || "";
+}
+
+/**
+ * Extracts flattened photo metadata from a report in exact document display order.
+ */
+export function extractReportPreviewPhotos(report: Report): PreviewPhotoItem[] {
+  const items: PreviewPhotoItem[] = [];
+  report.activities.forEach((activity) => {
+    activity.photos.forEach((photo, photoIdx) => {
+      const url = resolveReportPhotoUrl(photo);
+      if (!url) return;
+      items.push({
+        key: `${activity.id || activity.no}_${photo.id || photo.storagePath || photoIdx}`,
+        url,
+        fallbackStoragePath: photo.storagePath,
+        alt: photo.originalFileName || `Bukti aktivitas ${activity.no}`,
+        activityNo: activity.no,
+        activityDescription: activity.description?.trim() || "-",
+        timeLabel: `${activity.startTime} - ${activity.endTime} WITA`,
+      });
+    });
+  });
+  return items;
+}
+
+export function ReportPdfDocument(props: {
+  report: Report;
+  headerLines?: string[];
+  onPhotoClick?: (photoKey: string) => void;
+}) {
+  const { report, onPhotoClick } = props;
   const isPusdalops = isPusdalopsTeam(report.tim);
   const isJanMar = isJanToMarPeriod(report.reportDate || report.tanggal);
   const useJanMarPusdalops = isPusdalops && isJanMar;
@@ -112,23 +172,13 @@ export function ReportPdfDocument(props: { report: Report; headerLines?: string[
                 <td className="proof-cell">
                   {activity.photos.length > 0 ? (
                     <div className="proof-images-container">
-                      {activity.photos.map((photo) => {
-                        let photoUrl = photo.publicUrl;
-                        if (
-                          (!photoUrl ||
-                            photoUrl.trim() === "" ||
-                            photoUrl.includes("undefined")) &&
-                          photo.storagePath &&
-                          supabase
-                        ) {
-                          const { data } = supabase.storage
-                            .from("daily-report-proofs")
-                            .getPublicUrl(photo.storagePath);
-                          photoUrl = data?.publicUrl || "";
-                        }
-                        return (
+                      {activity.photos.map((photo, photoIdx) => {
+                        const photoUrl = resolveReportPhotoUrl(photo);
+                        const photoKey = `${activity.id || activity.no}_${photo.id || photo.storagePath || photoIdx}`;
+                        const isInteractive = Boolean(onPhotoClick && photoUrl);
+                        const imgElement = (
                           <img
-                            key={photo.id || photo.storagePath || photoUrl}
+                            key={photo.id || photo.storagePath || photoUrl || photoIdx}
                             src={photoUrl}
                             alt={photo.originalFileName || "Bukti aktivitas"}
                             className="proof-image"
@@ -147,6 +197,41 @@ export function ReportPdfDocument(props: { report: Report; headerLines?: string[
                               }
                             }}
                           />
+                        );
+
+                        if (!isInteractive) {
+                          return imgElement;
+                        }
+
+                        return (
+                          <div
+                            key={photo.id || photo.storagePath || photoUrl || photoIdx}
+                            className="proof-image-trigger"
+                            title="Klik untuk perbesar foto"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPhotoClick?.(photoKey);
+                            }}
+                          >
+                            {imgElement}
+                            <span className="proof-image-maximize-badge" aria-hidden="true">
+                              <svg
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2.2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                width="15"
+                                height="15"
+                              >
+                                <polyline points="15 3 21 3 21 9" />
+                                <polyline points="9 21 3 21 3 15" />
+                                <line x1="21" y1="3" x2="14" y2="10" />
+                                <line x1="3" y1="21" x2="10" y2="14" />
+                              </svg>
+                            </span>
+                          </div>
                         );
                       })}
                     </div>

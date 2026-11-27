@@ -14,7 +14,11 @@ import { AnchoredInlineWarning } from "./anchored-inline-warning";
 import { AutocompleteInput } from "./autocomplete-input";
 import { DeviceNameHistory } from "./device-name-history";
 import { FileUploadInput } from "./file-upload-input";
-import { ReportPdfDocument } from "./report-pdf-document";
+import {
+  ReportPdfDocument,
+  extractReportPreviewPhotos,
+} from "./report-pdf-document";
+import { ReportPhotoPopover } from "./report-photo-popover";
 import { extractImageFilesFromClipboard } from "../lib/image-optimizer";
 import pdfStyles from "../styles/report-pdf.css?inline";
 
@@ -660,6 +664,26 @@ export function EntryView(props: EntryViewProps) {
   const [showEmergencyNotice, setShowEmergencyNotice] = useState(true);
   const [hoveredActivityNo, setHoveredActivityNo] = useState<number | null>(null);
   const [focusedActivityNo, setFocusedActivityNo] = useState<number | null>(null);
+  const [photoPopoverIndex, setPhotoPopoverIndex] = useState<number | null>(null);
+
+  const previewPhotos = useMemo(
+    () => extractReportPreviewPhotos(props.preview),
+    [props.preview],
+  );
+
+  useEffect(() => {
+    if (isMobileOrTablet || previewPhotos.length === 0) {
+      setPhotoPopoverIndex(null);
+    }
+  }, [isMobileOrTablet, previewPhotos.length]);
+
+  const handlePreviewPhotoClick = (photoKey: string) => {
+    if (isMobileOrTablet) return;
+    const foundIdx = previewPhotos.findIndex((item) => item.key === photoKey);
+    if (foundIdx >= 0) {
+      setPhotoPopoverIndex(foundIdx);
+    }
+  };
 
   // Global paste handler: menangkap paste gambar saat hover di atas aktivitas atau saat sedang fokus di dalam field aktivitas
   useEffect(() => {
@@ -707,8 +731,17 @@ export function EntryView(props: EntryViewProps) {
         ".pdf-report-shell, .pdf-report-page { width: 100% !important; min-height: 100% !important; }",
         `.pdf-report-header { font-size: ${appliedPreviewSettings.headerFontSize}pt !important; margin-bottom: ${appliedPreviewSettings.headerMarginBottom}px !important; }`,
         `.pdf-report-page { padding: ${appliedPreviewSettings.contentPaddingTop}mm ${appliedPreviewSettings.contentPaddingRight}mm ${appliedPreviewSettings.contentPaddingBottom}mm ${appliedPreviewSettings.contentPaddingLeft}mm !important; font-family: ${appliedPreviewSettings.contentFontFamily} !important; font-size: ${appliedPreviewSettings.contentFontSize}pt !important; line-height: ${appliedPreviewSettings.contentLineHeight} !important; }`,
+        !isMobileOrTablet
+          ? [
+              ".pdf-report-main-table .proof-image-trigger { position: relative; display: inline-block; max-width: 100%; cursor: zoom-in; }",
+              ".pdf-report-main-table .proof-image { transition: filter 0.16s ease; }",
+              ".pdf-report-main-table .proof-image-trigger:hover .proof-image { filter: brightness(0.84); }",
+              ".pdf-report-main-table .proof-image-maximize-badge { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) scale(0.85); display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 9999px; background: rgba(15, 23, 42, 0.72); color: #ffffff; opacity: 0; transition: opacity 0.16s ease, transform 0.16s ease; pointer-events: none; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3); backdrop-filter: blur(4px); }",
+              ".pdf-report-main-table .proof-image-trigger:hover .proof-image-maximize-badge { opacity: 1; transform: translate(-50%, -50%) scale(1); }",
+            ].join("\n")
+          : "",
       ].join("\n"),
-    [appliedPreviewSettings],
+    [appliedPreviewSettings, isMobileOrTablet],
   );
 
   useEffect(() => {
@@ -2207,6 +2240,7 @@ export function EntryView(props: EntryViewProps) {
                 <ReportPdfDocument
                   report={props.preview}
                   headerLines={getHeaderLinesForTeam(props.preview.tim, activeTeamTypes)}
+                  onPhotoClick={!isMobileOrTablet ? handlePreviewPhotoClick : undefined}
                 />
               </div>
               <p className="mt-4 text-center text-sm font-medium text-[var(--text-muted)]">
@@ -2217,6 +2251,15 @@ export function EntryView(props: EntryViewProps) {
           </div>
         </div>
       </aside>
+
+      {!isMobileOrTablet && photoPopoverIndex !== null && previewPhotos.length > 0 ? (
+        <ReportPhotoPopover
+          photos={previewPhotos}
+          activeIndex={photoPopoverIndex}
+          onChangeIndex={setPhotoPopoverIndex}
+          onClose={() => setPhotoPopoverIndex(null)}
+        />
+      ) : null}
     </section>
   );
 }

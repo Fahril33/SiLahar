@@ -2074,8 +2074,8 @@ export function useReportDashboard() {
         await showSuccess(
           "Laporan tersimpan",
           isWitaFriday(submittedDate)
-            ? "terimakasih atas kerja keras anda. sampai jumpa hari senin."
-            : "terimakasih atas kerja keras anda. sampai jumpa besok",
+            ? "Terima kasih, sampai jumpa hari senin."
+            : "Terima kasih, sampai jumpa besok.",
         );
       } catch (err) {
         window.clearTimeout(slowSaveTimer);
