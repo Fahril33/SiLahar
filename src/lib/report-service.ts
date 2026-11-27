@@ -7,10 +7,10 @@ import type { NotificationSettings } from "../types/notification-settings";
 import {
   supabase,
   legacySupabase,
-  legacySupabaseUrl,
   getReadSupabaseClients,
   getSettingsSupabaseClients,
   getClientForUrl,
+  requirePrimarySupabaseClient,
 } from "./supabase";
 import { logSafeError, logSafeWarn } from "./logger";
 import { mapReportRow } from "./report-mappers";
@@ -135,7 +135,10 @@ async function removeExistingAssets(report: Report, client: SupabaseClient = sup
   }
 }
 
-export async function fetchReports() {
+export async function fetchReports(options?: {
+  includeAllDatabases?: boolean;
+}) {
+  const includeAllDatabases = Boolean(options?.includeAllDatabases);
   const clients = getReadSupabaseClients();
   if (clients.length === 0) {
     return [];
@@ -223,15 +226,17 @@ export async function fetchReports() {
       from += pageSize;
     }
 
-    // Evaluasi aturan routing periode database yang diatur admin
-    const filteredRows = allRows.filter((row) => {
-      const routedAccount = resolveAccountForDate(row.report_date);
-      // Jika aturan menetapkan periode ini dari DB Baru, jangan ambil dari database legacy
-      if (client === legacySupabase && supabase && routedAccount === "primary") {
-        return false;
-      }
-      return true;
-    });
+    // Evaluasi aturan routing periode database yang diatur admin (khusus admin dapat melihat dari kedua DB sekaligus)
+    const filteredRows = includeAllDatabases
+      ? allRows
+      : allRows.filter((row) => {
+          const routedAccount = resolveAccountForDate(row.report_date);
+          // Jika aturan menetapkan periode ini dari DB Baru, jangan ambil dari database legacy
+          if (client === legacySupabase && supabase && routedAccount === "primary") {
+            return false;
+          }
+          return true;
+        });
 
     return filteredRows.map((row) =>
       mapReportRow(
@@ -883,49 +888,30 @@ export async function fetchNotificationSettings() {
 export async function saveNotificationSettingsToDatabase(
   settings: NotificationSettings,
 ) {
-  const clients = getReadSupabaseClients();
-  if (clients.length === 0) {
-    throw new Error("Supabase client belum terkonfigurasi.");
-  }
-
-  let savedAny = false;
-  let lastError: any = null;
-
-  for (const client of clients) {
-    try {
-      const { error } = await client.from("app_settings").upsert(
-        {
-          key: "notification_settings",
-          value: {
-            show_admin_sound_settings: settings.showAdminSoundSettings,
-            disable_sound_responses_for_all_users:
-              settings.disableSoundResponsesForAllUsers,
-            success: {
-              mode: settings.success.mode,
-              specific_file: settings.success.specificFile,
-            },
-            fail: {
-              mode: settings.fail.mode,
-              specific_file: settings.fail.specificFile,
-            },
-          },
-          updated_at: new Date().toISOString(),
+  const primaryClient = requirePrimarySupabaseClient();
+  const { error } = await primaryClient.from("app_settings").upsert(
+    {
+      key: "notification_settings",
+      value: {
+        show_admin_sound_settings: settings.showAdminSoundSettings,
+        disable_sound_responses_for_all_users:
+          settings.disableSoundResponsesForAllUsers,
+        success: {
+          mode: settings.success.mode,
+          specific_file: settings.success.specificFile,
         },
-        { onConflict: "key" },
-      );
+        fail: {
+          mode: settings.fail.mode,
+          specific_file: settings.fail.specificFile,
+        },
+      },
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "key" },
+  );
 
-      if (!error) {
-        savedAny = true;
-      } else {
-        lastError = error;
-      }
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  if (!savedAny && lastError) {
-    throw lastError;
+  if (error) {
+    throw error;
   }
 
   return fetchNotificationSettings();
@@ -1128,10 +1114,7 @@ export async function signOutAdminAccount() {
 }
 
 export async function saveReportRulesToDatabase(rules: ReportRules) {
-  const clients = getReadSupabaseClients();
-  if (clients.length === 0) {
-    throw new Error("Supabase client belum terkonfigurasi.");
-  }
+  const primaryClient = requirePrimarySupabaseClient();
 
   const normalizedRules: ReportRules = {
     allowAnyReportDate: rules.allowAnyReportDate ?? false,
@@ -1139,36 +1122,21 @@ export async function saveReportRulesToDatabase(rules: ReportRules) {
     systemStartDate: rules.systemStartDate || "",
   };
 
-  let savedAny = false;
-  let lastError: any = null;
+  const { error } = await primaryClient.from("app_settings").upsert(
+    {
+      key: "report_rules",
+      value: {
+        allow_any_report_date: normalizedRules.allowAnyReportDate,
+        max_photos_per_activity: normalizedRules.maxPhotosPerActivity,
+        system_start_date: normalizedRules.systemStartDate,
+      },
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "key" },
+  );
 
-  for (const client of clients) {
-    try {
-      const { error } = await client.from("app_settings").upsert(
-        {
-          key: "report_rules",
-          value: {
-            allow_any_report_date: normalizedRules.allowAnyReportDate,
-            max_photos_per_activity: normalizedRules.maxPhotosPerActivity,
-            system_start_date: normalizedRules.systemStartDate,
-          },
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "key" },
-      );
-
-      if (!error) {
-        savedAny = true;
-      } else {
-        lastError = error;
-      }
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  if (!savedAny && lastError) {
-    throw lastError;
+  if (error) {
+    throw error;
   }
 
   return fetchReportRules();
@@ -1252,32 +1220,13 @@ export async function renameReporterDirectoryProfile(
   reporterId: string,
   nextName: string,
 ) {
-  const clients = getReadSupabaseClients();
-  if (clients.length === 0) {
-    throw new Error("Supabase client belum terkonfigurasi.");
-  }
-
-  let updatedAny = false;
-  let lastError: any = null;
-
-  for (const client of clients) {
-    try {
-      const { error } = await client.rpc("rename_reporter_directory_profile", {
-        reporter_id_input: reporterId,
-        next_full_name_input: formatReporterNameForDatabase(nextName),
-      });
-      if (!error) {
-        updatedAny = true;
-      } else {
-        lastError = error;
-      }
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  if (!updatedAny && lastError) {
-    throw lastError;
+  const primaryClient = requirePrimarySupabaseClient();
+  const { error } = await primaryClient.rpc("rename_reporter_directory_profile", {
+    reporter_id_input: reporterId,
+    next_full_name_input: formatReporterNameForDatabase(nextName),
+  });
+  if (error) {
+    throw error;
   }
 }
 
@@ -1683,16 +1632,36 @@ export async function authenticateReporter(
 
       if (!error && data && data.length > 0) {
         const row = data[0];
+        let activeRow = row;
 
-        // If authenticated from legacy client, automatically sync profile to new primary database
+        // If authenticated from legacy client, sync to primary and return the PRIMARY profile ID
         if (client !== supabase && supabase) {
           try {
-            await supabase.rpc("register_reporter", {
+            const { data: registered } = await supabase.rpc("register_reporter", {
               reporter_name: row.full_name,
               pass: pass,
             });
+            if (registered && registered.length > 0) {
+              activeRow = registered[0];
+            }
           } catch {
             // ignore if already registered
+          }
+
+          if (activeRow === row) {
+            try {
+              const { data: existingPrimary } = await supabase
+                .from("reporter_directory")
+                .select("id, full_name, first_reported_at, last_reported_at, total_reports, is_active")
+                .ilike("full_name", row.full_name.trim())
+                .limit(1)
+                .maybeSingle();
+              if (existingPrimary?.id) {
+                activeRow = existingPrimary;
+              }
+            } catch {
+              // keep activeRow fallback
+            }
           }
         }
 
@@ -1704,7 +1673,10 @@ export async function authenticateReporter(
             const { data: unitRow } = await unitClient
               .from("reporter_directory")
               .select("unit_name")
-              .eq(client === unitClient ? "id" : "full_name", client === unitClient ? row.id : row.full_name)
+              .eq(
+                unitClient === supabase ? "id" : "full_name",
+                unitClient === supabase ? activeRow.id : activeRow.full_name,
+              )
               .maybeSingle();
             if (unitRow && typeof unitRow.unit_name === "string" && unitRow.unit_name.trim()) {
               unitName = unitRow.unit_name.trim().toUpperCase();
@@ -1716,13 +1688,15 @@ export async function authenticateReporter(
         }
 
         return {
-          id: row.id,
-          fullName: row.full_name,
+          id: activeRow.id,
+          primaryId: client === supabase || activeRow !== row ? activeRow.id : undefined,
+          legacyId: client !== supabase ? row.id : undefined,
+          fullName: activeRow.full_name,
           unitName,
-          firstReportedAt: row.first_reported_at,
-          lastReportedAt: row.last_reported_at,
-          totalReports: row.total_reports,
-          isActive: row.is_active,
+          firstReportedAt: activeRow.first_reported_at,
+          lastReportedAt: activeRow.last_reported_at,
+          totalReports: activeRow.total_reports,
+          isActive: activeRow.is_active,
           password: pass,
         };
       }
@@ -1764,6 +1738,48 @@ export async function registerReporter(name: string, pass: string): Promise<Repo
   };
 }
 
+async function resolvePrimaryReporterId(
+  primaryClient: SupabaseClient,
+  reporterId: string,
+  primaryIdOption?: string | null,
+  lookupName?: string,
+): Promise<string | null> {
+  const candidateId = primaryIdOption || reporterId;
+
+  if (candidateId && !candidateId.startsWith("orphan-")) {
+    try {
+      const { data } = await primaryClient
+        .from("reporter_directory")
+        .select("id")
+        .eq("id", candidateId)
+        .maybeSingle();
+      if (data?.id) {
+        return data.id;
+      }
+    } catch {
+      // continue to name lookup
+    }
+  }
+
+  if (lookupName && lookupName.trim()) {
+    try {
+      const { data } = await primaryClient
+        .from("reporter_directory")
+        .select("id")
+        .ilike("full_name", lookupName.trim())
+        .limit(1)
+        .maybeSingle();
+      if (data?.id) {
+        return data.id;
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  return candidateId && !candidateId.startsWith("orphan-") ? candidateId : null;
+}
+
 export async function updateReporterTeam(
   reporterId: string,
   nextTeam: string | null | undefined,
@@ -1773,62 +1789,48 @@ export async function updateReporterTeam(
     fullName?: string;
   },
 ): Promise<{ syncedToDb: boolean }> {
-  const clients = getReadSupabaseClients();
-  if (clients.length === 0) {
+  if (!supabase) {
     return { syncedToDb: false };
   }
 
   const cleanedTeam = (nextTeam || "").trim().toUpperCase();
-  let updatedAny = false;
-
-  for (const client of clients) {
-    const isPrimary = client === supabase;
-    let targetId = isPrimary
-      ? options?.primaryId || reporterId
-      : options?.legacyId || reporterId;
-
-    try {
-      if (options?.fullName && (!targetId || targetId.startsWith("orphan-"))) {
-        const { data: found } = await client
-          .from("reporter_directory")
-          .select("id")
-          .eq("full_name", options.fullName.trim())
-          .maybeSingle();
-        if (found?.id) {
-          targetId = found.id;
-        }
-      }
-
-      if (!targetId || targetId.startsWith("orphan-")) continue;
-
-      const { error: rpcErr } = await client.rpc("update_reporter_team", {
-        reporter_id: targetId,
-        next_team: cleanedTeam,
-      });
-
-      if (!rpcErr) {
-        updatedAny = true;
-      } else {
-        // Admin fallback if RPC not yet migrated on this client
-        const { error: directErr } = await client
-          .from("reporter_directory")
-          .update({
-            unit_name: cleanedTeam || null,
-          })
-          .eq("id", targetId);
-
-        if (!directErr) {
-          updatedAny = true;
-        } else {
-          logSafeWarn("update_reporter_team RPC/update belum tersedia di client:", rpcErr);
-        }
-      }
-    } catch (err) {
-      logSafeWarn("Gagal menyinkronkan unit_name tim pelapor:", err);
-    }
+  const targetId = await resolvePrimaryReporterId(
+    supabase,
+    reporterId,
+    options?.primaryId,
+    options?.fullName,
+  );
+  if (!targetId) {
+    return { syncedToDb: false };
   }
 
-  return { syncedToDb: updatedAny };
+  try {
+    const { error: rpcErr } = await supabase.rpc("update_reporter_team", {
+      reporter_id: targetId,
+      next_team: cleanedTeam,
+    });
+
+    if (!rpcErr) {
+      return { syncedToDb: true };
+    }
+
+    const { error: directErr } = await supabase
+      .from("reporter_directory")
+      .update({
+        unit_name: cleanedTeam || null,
+      })
+      .eq("id", targetId);
+
+    if (!directErr) {
+      return { syncedToDb: true };
+    }
+
+    logSafeWarn("update_reporter_team RPC/update belum tersedia di primary:", rpcErr);
+  } catch (err) {
+    logSafeWarn("Gagal menyinkronkan unit_name tim pelapor:", err);
+  }
+
+  return { syncedToDb: false };
 }
 
 export async function updateReporterProfile(
@@ -1841,80 +1843,38 @@ export async function updateReporterProfile(
     oldName?: string;
   },
 ) {
-  const clients = getReadSupabaseClients();
-  if (clients.length === 0) {
-    throw new Error("Supabase client belum terkonfigurasi.");
+  const primaryClient = requirePrimarySupabaseClient();
+  const targetId = await resolvePrimaryReporterId(
+    primaryClient,
+    reporterId,
+    options?.primaryId,
+    options?.oldName,
+  );
+  if (!targetId) {
+    throw new Error("Profil pelapor di database utama tidak ditemukan.");
   }
 
-  let updatedAny = false;
-  let lastError: any = null;
+  const { error } = await primaryClient.rpc("update_reporter_profile", {
+    reporter_id: targetId,
+    next_name: nextName,
+    next_password: nextPass,
+  });
 
-  for (const client of clients) {
-    const isPrimary = client === supabase;
-    let targetId = isPrimary
-      ? options?.primaryId || reporterId
-      : options?.legacyId || reporterId;
-
-    try {
-      // Find matching user in this client if oldName provided and targetId not found
-      if (options?.oldName) {
-        let userRow: { id: string } | null = null;
-        if (targetId && !targetId.startsWith("orphan-")) {
-          try {
-            const { data } = await client
-              .from("reporter_directory")
-              .select("id")
-              .eq("id", targetId)
-              .maybeSingle();
-            if (data?.id) userRow = data;
-          } catch {}
-        }
-        if (!userRow) {
-          try {
-            const { data } = await client
-              .from("reporter_directory")
-              .select("id")
-              .eq("full_name", options.oldName.trim())
-              .maybeSingle();
-            if (data?.id) userRow = data;
-          } catch {}
-        }
-        if (userRow?.id) {
-          targetId = userRow.id;
-        }
-      }
-
-      const { error } = await client.rpc("update_reporter_profile", {
-        reporter_id: targetId,
-        next_name: nextName,
-        next_password: nextPass,
-      });
-
-      if (!error) {
-        updatedAny = true;
-      } else {
-        // Fallback: direct update if RPC is missing
-        const { error: directErr } = await client
-          .from("reporter_directory")
-          .update({
-            full_name: nextName,
-            normalized_name: formatReporterNameForDatabase(nextName),
-          })
-          .eq("id", targetId);
-
-        if (!directErr) {
-          updatedAny = true;
-        } else {
-          lastError = error;
-        }
-      }
-    } catch (err) {
-      lastError = err;
-    }
+  if (!error) {
+    return;
   }
 
-  if (!updatedAny && lastError) {
-    throw lastError;
+  // Fallback: direct update if RPC is missing
+  const { error: directErr } = await primaryClient
+    .from("reporter_directory")
+    .update({
+      full_name: nextName,
+      normalized_name: formatReporterNameForDatabase(nextName),
+    })
+    .eq("id", targetId);
+
+  if (directErr) {
+    throw error;
   }
 }
 
@@ -1950,73 +1910,11 @@ export async function adminGetReporterPasswords(): Promise<Record<string, string
 }
 
 export async function resolveTargetClientForReport(
-  existingReport: Report | null,
-  reportId?: string,
-): Promise<{ client: SupabaseClient; account: "primary" | "legacy" }> {
-  // If legacySupabase is not configured, always return primary supabase
-  if (!legacySupabase) {
-    if (!supabase) throw new Error("Supabase client belum terkonfigurasi.");
-    return { client: supabase, account: "primary" };
-  }
-
-  // 0. Evaluasi aturan routing periode database
-  const routedAccount = resolveAccountForDate(existingReport?.reportDate);
-  if (routedAccount === "primary" && supabase) {
-    return { client: supabase, account: "primary" };
-  }
-
-  // 1. If explicitly tagged as legacy
-  if (existingReport?.databaseAccount === "legacy") {
-    return { client: legacySupabase, account: "legacy" };
-  }
-
-  // 2. If existingReport photos point to legacySupabaseUrl
-  if (
-    existingReport?.activities?.some((a) =>
-      a.photos?.some((p) => p.publicUrl?.includes(legacySupabaseUrl || "___never___")),
-    )
-  ) {
-    return { client: legacySupabase, account: "legacy" };
-  }
-
-  const targetId = existingReport?.id || reportId;
-  if (!targetId) {
-    return { client: supabase || legacySupabase, account: supabase ? "primary" : "legacy" };
-  }
-
-  // 3. Verify where this report actually exists: check primary first
-  if (supabase) {
-    try {
-      const { data } = await supabase
-        .from("daily_reports")
-        .select("id")
-        .eq("id", targetId)
-        .maybeSingle();
-
-      if (data?.id) {
-        return { client: supabase, account: "primary" };
-      }
-    } catch {
-      // continue to legacy check
-    }
-  }
-
-  // 4. Check legacy
-  try {
-    const { data: legacyData } = await legacySupabase
-      .from("daily_reports")
-      .select("id")
-      .eq("id", targetId)
-      .maybeSingle();
-
-    if (legacyData?.id) {
-      return { client: legacySupabase, account: "legacy" };
-    }
-  } catch {
-    // fallback
-  }
-
-  return { client: supabase || legacySupabase, account: supabase ? "primary" : "legacy" };
+  _existingReport: Report | null,
+  _reportId?: string,
+): Promise<{ client: SupabaseClient; account: "primary" }> {
+  const primaryClient = requirePrimarySupabaseClient();
+  return { client: primaryClient, account: "primary" };
 }
 
 async function upsertReporterDirectory(name: string, client: SupabaseClient = supabase!) {
@@ -2035,17 +1933,6 @@ async function upsertReporterDirectory(name: string, client: SupabaseClient = su
 
   if (!data) {
     throw new Error("Gagal mendapatkan ID reporter dari database.");
-  }
-
-  // Also sync reporter directory to primary database if we are targeting legacy
-  if (client !== supabase && supabase) {
-    try {
-      await supabase.rpc("upsert_reporter_directory_for_report", {
-        reporter_name_input: formattedName,
-      });
-    } catch {
-      // ignore sync error
-    }
   }
 
   return data as string;
@@ -2146,39 +2033,47 @@ async function upsertReportRow(
   }
 
   if (existingReport && existingReport.source !== "local") {
-    let { data, error } = await targetClient
+    const { data: existingInTarget } = await targetClient
       .from("daily_reports")
-      .update(payload)
-      .eq("id", existingReport.id)
       .select("id")
+      .eq("id", existingReport.id)
       .maybeSingle();
 
-    if (error && (error.code === "23503" || error.message.includes("foreign key constraint"))) {
-      console.warn("FK constraint encountered during update, retrying with null template references:", error.message);
-      payload.template_id = null;
-      payload.template_approver_coordinator_id = null;
-      payload.template_approver_division_head_id = null;
-      const retry = await targetClient
+    if (existingInTarget?.id) {
+      let { data, error } = await targetClient
         .from("daily_reports")
         .update(payload)
         .eq("id", existingReport.id)
         .select("id")
         .maybeSingle();
-      data = retry.data;
-      error = retry.error;
-    }
 
-    if (error) {
-      throw error;
-    }
+      if (error && (error.code === "23503" || error.message.includes("foreign key constraint"))) {
+        console.warn("FK constraint encountered during update, retrying with null template references:", error.message);
+        payload.template_id = null;
+        payload.template_approver_coordinator_id = null;
+        payload.template_approver_division_head_id = null;
+        const retry = await targetClient
+          .from("daily_reports")
+          .update(payload)
+          .eq("id", existingReport.id)
+          .select("id")
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
 
-    if (!data) {
-      throw new Error(
-        "Laporan tidak dapat diperbarui. Kemungkinan tanggal laporan sudah lewat dan akses dibatasi oleh aturan sistem.",
-      );
-    }
+      if (error) {
+        throw error;
+      }
 
-    return data.id as string;
+      if (!data) {
+        throw new Error(
+          "Laporan tidak dapat diperbarui. Kemungkinan tanggal laporan sudah lewat dan akses dibatasi oleh aturan sistem.",
+        );
+      }
+
+      return data.id as string;
+    }
   }
 
   payload.id = existingReport?.id ?? reportId;
@@ -2233,10 +2128,6 @@ export async function saveReportToDatabase(
   reportRules: ReportRules = initialReportRules,
   onStage?: (stageId: string, detail?: string) => void,
 ) {
-  if (!supabase && !legacySupabase) {
-    throw new Error("Supabase client belum terkonfigurasi.");
-  }
-
   const reportId = existingReport?.id ?? generateUUID();
   const { client: targetClient } = await resolveTargetClientForReport(existingReport, reportId);
 
@@ -2280,32 +2171,19 @@ export async function saveReportToDatabase(
           const file = await optimizeReportImage(rawFile);
           const storagePath = `${reportId}/${activityId}/${Date.now()}-${fileIndex}-${sanitizeFileName(file.name)}`;
 
-          let activeStorageClient = targetClient;
-          let uploadResult = await activeStorageClient.storage
+          const uploadResult = await targetClient.storage
             .from(PROOF_BUCKET)
             .upload(storagePath, file, {
               upsert: false,
               contentType: file.type || "image/jpeg",
             });
 
-          // Fallback to primary supabase storage if target is legacy and storage upload fails
-          if (uploadResult.error && activeStorageClient !== supabase && supabase) {
-            logSafeWarn("Gagal upload ke storage target, mencoba storage akun utama:", uploadResult.error);
-            activeStorageClient = supabase;
-            uploadResult = await activeStorageClient.storage
-              .from(PROOF_BUCKET)
-              .upload(storagePath, file, {
-                upsert: false,
-                contentType: file.type || "image/jpeg",
-              });
-          }
-
           if (uploadResult.error) {
             throw uploadResult.error;
           }
           newUploadedPaths.push(storagePath);
 
-          const { data: publicUrlData } = activeStorageClient.storage.from(PROOF_BUCKET).getPublicUrl(storagePath);
+          const { data: publicUrlData } = targetClient.storage.from(PROOF_BUCKET).getPublicUrl(storagePath);
           uploadedList.push({
             storagePath,
             publicUrl: publicUrlData.publicUrl,
@@ -2316,11 +2194,9 @@ export async function saveReportToDatabase(
       }
     }
   } catch (err) {
-    // If any file upload fails, clean up successfully uploaded files in this session
+    // If any file upload fails, clean up successfully uploaded files in primary storage
     if (newUploadedPaths.length > 0) {
-      for (const c of getReadSupabaseClients()) {
-        await c.storage.from(PROOF_BUCKET).remove(newUploadedPaths).catch(console.error);
-      }
+      await targetClient.storage.from(PROOF_BUCKET).remove(newUploadedPaths).catch(console.error);
     }
     throw err;
   }
@@ -2336,13 +2212,11 @@ export async function saveReportToDatabase(
       .flatMap((activity) => activity.photos.map((photo) => photo.storagePath))
       .filter((path) => !keptStoragePaths.has(path));
 
-    if (deletedStoragePaths.length > 0) {
-      for (const client of getReadSupabaseClients()) {
-        try {
-          await client.storage.from(PROOF_BUCKET).remove(deletedStoragePaths);
-        } catch (err) {
-          logSafeWarn("Gagal menghapus photo storage:", err);
-        }
+    if (deletedStoragePaths.length > 0 && existingReport.databaseAccount !== "legacy") {
+      try {
+        await targetClient.storage.from(PROOF_BUCKET).remove(deletedStoragePaths);
+      } catch (err) {
+        logSafeWarn("Gagal menghapus photo storage:", err);
       }
     }
 

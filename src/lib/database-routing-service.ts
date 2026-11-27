@@ -16,8 +16,8 @@ export const DEFAULT_DATABASE_PERIOD_ROUTING: DatabasePeriodRoutingConfig = {
       name: "Periode Awal Tahun (Januari - Agustus 2026)",
       startDate: "2026-01-01",
       endDate: "2026-08-31",
-      targetAccount: "legacy",
-      description: "Data laporan historis sebelum migrasi diambil dari Database Lama.",
+      targetAccount: "primary",
+      description: "Periode awal tahun 2026 diarahkan ke Database Utama.",
       enabled: true,
     },
     {
@@ -146,9 +146,9 @@ export async function saveDatabasePeriodRouting(
 
   setCachedDatabasePeriodRouting(updatedConfig);
 
-  const targetClient = supabase || legacySupabase;
+  const targetClient = supabase;
   if (!targetClient) {
-    throw new Error("Koneksi Supabase belum siap.");
+    throw new Error("Koneksi Supabase primary belum siap.");
   }
 
   const { error } = await targetClient.from("app_settings").upsert(

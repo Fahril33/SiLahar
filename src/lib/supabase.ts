@@ -39,6 +39,14 @@ export const legacySupabase =
     ? createClient(legacySupabaseUrl, legacySupabaseAnonKey)
     : null;
 
+/** Returns the primary Supabase client, throwing if not configured. */
+export function requirePrimarySupabaseClient(): SupabaseClient {
+  if (!supabase) {
+    throw new Error("Koneksi Supabase primary belum terkonfigurasi.");
+  }
+  return supabase;
+}
+
 /** Returns list of all configured Supabase clients for unified reading (primary first, then legacy). */
 export function getReadSupabaseClients(): SupabaseClient[] {
   const clients: SupabaseClient[] = [];

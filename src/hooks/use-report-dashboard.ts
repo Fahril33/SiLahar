@@ -74,7 +74,10 @@ import {
   getTemplateApproverByRole,
   getRegisteredCoordinatorForTeam,
 } from "../lib/report-template-defaults";
-import { resolveAccountForDate } from "../lib/database-routing-service";
+import {
+  fetchDatabasePeriodRouting,
+  resolveAccountForDate,
+} from "../lib/database-routing-service";
 import {
   applyTemplateDefaultsToDraft,
   createEmptyDraft,
@@ -218,23 +221,45 @@ function buildPendingPreviewMap(
   );
 }
 
-function mapOriginalActivityPhotos(report: Report) {
+function normalizeLoadedPhotoForDraft(
+  photo: ReportActivityPhoto,
+  report: Report,
+): ReportActivityPhoto {
+  let url = photo.publicUrl;
   const targetAccount = resolveAccountForDate(report.reportDate);
+  if (
+    report.databaseAccount !== "legacy" &&
+    targetAccount === "primary" &&
+    photo.storagePath &&
+    supabase
+  ) {
+    const { data } = supabase.storage
+      .from("daily-report-proofs")
+      .getPublicUrl(photo.storagePath);
+    url = data?.publicUrl || url;
+  } else if (
+    (!url || url.trim() === "" || url.includes("undefined")) &&
+    photo.storagePath
+  ) {
+    const client =
+      (photo.publicUrl ? getClientForUrl(photo.publicUrl) : null) ||
+      (report.databaseAccount === "legacy" ? legacySupabase : supabase) ||
+      supabase;
+    const { data } =
+      client?.storage.from("daily-report-proofs").getPublicUrl(photo.storagePath) ||
+      {};
+    url = data?.publicUrl || "";
+  }
+  return { ...photo, publicUrl: url };
+}
+
+function mapOriginalActivityPhotos(report: Report) {
   return Object.fromEntries(
     report.activities.map((activity) => [
       activity.no,
-      (activity.photos ?? []).map(p => {
-        let url = p.publicUrl;
-        if (targetAccount === "primary" && p.storagePath && supabase) {
-          const { data } = supabase.storage.from("daily-report-proofs").getPublicUrl(p.storagePath);
-          url = data?.publicUrl || url;
-        } else if ((!url || url.trim() === "" || url.includes("undefined")) && p.storagePath) {
-          const client = (p.publicUrl ? getClientForUrl(p.publicUrl) : null) || (report.databaseAccount === "legacy" ? legacySupabase : supabase) || supabase;
-          const { data } = client?.storage.from("daily-report-proofs").getPublicUrl(p.storagePath) || {};
-          url = data?.publicUrl || "";
-        }
-        return { ...p, publicUrl: url };
-      }),
+      (activity.photos ?? []).map((photo) =>
+        normalizeLoadedPhotoForDraft(photo, report),
+      ),
     ]),
   ) as Record<number, ReportActivityPhoto[]>;
 }
@@ -516,6 +541,7 @@ export function useReportDashboard() {
     let alive = true;
     void getActiveAdminSession().then((session) => {
       if (!alive) return;
+      adminSessionRef.current = session;
       setAdminSession(session);
       if (typeof window !== "undefined") {
         if (session) {
@@ -527,6 +553,7 @@ export function useReportDashboard() {
     }).catch(err => {
       logSafeError(err, "Dashboard/AdminAuth");
       if (alive) {
+        adminSessionRef.current = null;
         setAdminSession(null);
         if (typeof window !== "undefined") {
           window.localStorage.removeItem("silahar:admin-session-active");
@@ -535,6 +562,8 @@ export function useReportDashboard() {
     }).finally(() => { if (alive) setAdminAuthLoading(false); });
 
     const unsubscribe = subscribeAdminSession((session) => {
+      const wasAdmin = Boolean(adminSessionRef.current);
+      adminSessionRef.current = session;
       setAdminSession(session);
       setAdminAuthLoading(false);
       if (typeof window !== "undefined") {
@@ -543,6 +572,9 @@ export function useReportDashboard() {
         } else {
           window.localStorage.removeItem("silahar:admin-session-active");
         }
+      }
+      if (wasAdmin && !session) {
+        void loadDashboardData({ includeAllDatabases: false });
       }
     });
     return () => { alive = false; unsubscribe(); };
@@ -712,14 +744,23 @@ export function useReportDashboard() {
     }
   }
 
-  async function loadDashboardData() {
+  async function loadDashboardData(options?: { includeAllDatabases?: boolean }) {
     lastDashboardLoadTimeRef.current = Date.now();
     setLoading(true);
     try {
+      let includeAllDatabases = options?.includeAllDatabases;
+      if (includeAllDatabases === undefined) {
+        if (adminSessionRef.current) {
+          includeAllDatabases = true;
+        } else {
+          const activeAdmin = await getActiveAdminSession().catch(() => null);
+          includeAllDatabases = Boolean(activeAdmin);
+        }
+      }
       const [dbR, dbRP, dbRules, dbET, dbATC, dbNS, dbTT] = await Promise.all([
-        fetchReports(), fetchReporterDirectoryProfiles(), fetchReportRules(),
+        fetchReports({ includeAllDatabases }), fetchReporterDirectoryProfiles(), fetchReportRules(),
         fetchExcelReportTemplates(), fetchActiveReportTemplateConfig(), fetchNotificationSettings(),
-        fetchTeamTypes(),
+        fetchTeamTypes(), fetchDatabasePeriodRouting().catch(() => null),
       ]);
       setTeamTypes(dbTT);
       teamTypesRef.current = dbTT;
@@ -768,8 +809,11 @@ export function useReportDashboard() {
           // If profile exists in new DB, seamlessly sync profile details while preserving session without requiring re-login
           const syncedSession: ReporterDirectoryProfile = {
             ...currentUserSession,
-            id: matchingDbProfile.id,
+            id: matchingDbProfile.primaryId || matchingDbProfile.id,
+            primaryId: matchingDbProfile.primaryId ?? currentUserSession.primaryId,
+            legacyId: matchingDbProfile.legacyId ?? currentUserSession.legacyId,
             fullName: matchingDbProfile.fullName,
+            unitName: matchingDbProfile.unitName ?? currentUserSession.unitName,
             isActive: matchingDbProfile.isActive,
             totalReports: matchingDbProfile.totalReports,
             firstReportedAt: matchingDbProfile.firstReportedAt,
@@ -1684,19 +1728,9 @@ export function useReportDashboard() {
         description: a.description,
         startTime: a.startTime,
         endTime: a.endTime,
-        photos: (a.photos ?? []).map(p => {
-          let url = p.publicUrl;
-          const targetAccount = resolveAccountForDate(report.reportDate);
-          if (targetAccount === "primary" && p.storagePath && supabase) {
-            const { data } = supabase.storage.from("daily-report-proofs").getPublicUrl(p.storagePath);
-            url = data?.publicUrl || url;
-          } else if ((!url || url.trim() === "" || url.includes("undefined")) && p.storagePath) {
-            const client = (p.publicUrl ? getClientForUrl(p.publicUrl) : null) || (report.databaseAccount === "legacy" ? legacySupabase : supabase) || supabase;
-            const { data } = client?.storage.from("daily-report-proofs").getPublicUrl(p.storagePath) || {};
-            url = data?.publicUrl || "";
-          }
-          return { ...p, publicUrl: url };
-        }),
+        photos: (a.photos ?? []).map((photo) =>
+          normalizeLoadedPhotoForDraft(photo, report),
+        ),
       })),
       approverCoordinatorTemplateId: registeredCoord.templateId || report.approverCoordinatorTemplateId,
       approverCoordinator: registeredCoord.coordinatorName || report.approverCoordinator,
@@ -2406,12 +2440,14 @@ export function useReportDashboard() {
     setAdminActiveAction("login");
     try {
       const sess = await signInAdminAccount(adminEmail, adminPassword);
+      adminSessionRef.current = sess;
       setAdminSession(sess);
       if (typeof window !== "undefined") {
         window.localStorage.setItem("silahar:admin-session-active", "true");
       }
       setAdminEmail(""); 
       setAdminPassword("");
+      await loadDashboardData({ includeAllDatabases: true });
       await showSuccess("Login berhasil", `Selamat datang, ${sess.profile.fullName}.`);
     } catch (err) { logSafeError(err, "Dashboard/AdminLogin"); await showError("Login gagal", "Periksa email and password."); }
     finally { setAdminSubmitting(false); setAdminActiveAction(null); }
@@ -2424,11 +2460,13 @@ export function useReportDashboard() {
     setAdminSubmitting(true);
     setAdminActiveAction("logout");
     try {
+      adminSessionRef.current = null;
       await signOutAdminAccount();
       setAdminSession(null);
       if (typeof window !== "undefined") {
         window.localStorage.removeItem("silahar:admin-session-active");
       }
+      await loadDashboardData({ includeAllDatabases: false });
       await showSuccess("Logout berhasil", "Sesi ditutup.");
     }
     catch (err) { logSafeError(err, "Dashboard/AdminLogout"); await showError("Logout gagal", "Sesi belum ditutup."); }
@@ -2589,7 +2627,22 @@ export function useReportDashboard() {
     }
     setUserSubmitting(true);
     try {
-      await updateReporterProfile(userSession.id, nextName, nextPass);
+      const matchingProfile = reporterProfiles.find((p) =>
+        isSameReporterName(p.fullName, userSession.fullName),
+      );
+      const resolvedPrimaryId =
+        userSession.primaryId || matchingProfile?.primaryId || null;
+      const shouldUpdateIdentity =
+        nextName.trim() !== userSession.fullName.trim() ||
+        nextPass !== userSession.password;
+
+      if (shouldUpdateIdentity) {
+        await updateReporterProfile(userSession.id, nextName, nextPass, {
+          primaryId: resolvedPrimaryId,
+          oldName: userSession.fullName,
+        });
+      }
+
       const activeTeamList =
         teamTypesRef.current.length > 0
           ? teamTypesRef.current
@@ -2602,14 +2655,15 @@ export function useReportDashboard() {
       if (nextTeam !== undefined) {
         setLocalUserTeamOverride(userSession.id, normalizedTeam);
         await updateReporterTeam(userSession.id, normalizedTeam, {
-          primaryId: userSession.primaryId,
-          legacyId: userSession.legacyId,
+          primaryId: resolvedPrimaryId,
           fullName: nextName,
         });
       }
 
       const updatedProfile: ReporterDirectoryProfile = {
         ...userSession,
+        id: resolvedPrimaryId || userSession.id,
+        primaryId: resolvedPrimaryId ?? userSession.primaryId,
         fullName: nextName,
         password: nextPass,
         unitName: normalizedTeam,

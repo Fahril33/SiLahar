@@ -61,9 +61,16 @@ type ReportRow = {
 function mapPhoto(row: PhotoRow, client?: SupabaseClient | null, reportDate?: string): ReportActivityPhoto {
   let publicUrl = row.public_url;
   const targetAccount = resolveAccountForDate(reportDate);
+  const isFromLegacyClient = Boolean(legacySupabase && client === legacySupabase);
 
-  // Jika periode dialihkan ke DB Baru atau client aktif adalah DB baru, arahkan langsung ke storage baru
-  if ((targetAccount === "primary" || client === supabase) && row.storage_path && supabaseUrl) {
+  // Jangan alihkan ke storage DB baru jika foto berasal langsung dari database legacy
+  if (isFromLegacyClient) {
+    if ((!publicUrl || publicUrl.trim() === "" || publicUrl.includes("undefined")) && row.storage_path) {
+      const { data } = legacySupabase!.storage.from("daily-report-proofs").getPublicUrl(row.storage_path);
+      publicUrl = data?.publicUrl || "";
+    }
+  } else if ((targetAccount === "primary" || client === supabase) && row.storage_path && supabaseUrl) {
+    // Jika periode dialihkan ke DB Baru atau client aktif adalah DB baru, arahkan langsung ke storage baru
     publicUrl = `${supabaseUrl}/storage/v1/object/public/daily-report-proofs/${row.storage_path}`;
   } else {
     const activeClient = client || (publicUrl ? getClientForUrl(publicUrl) : null) || supabase;
